@@ -25,4 +25,7 @@ public interface FileIO extends Closeable {
 
     /** Makes every earlier write to this file durable (fsync). */
     void force() throws IOException;
+
+    /** Cuts the file to {@code size} bytes. Like a rename, it is a metadata change: only a later {@link #force} makes it durable. */
+    void truncate(long size) throws IOException;
 }

@@ -143,7 +143,7 @@ public class LRUCache<K,V> {
             boolean pinned = false;
             if (entry.value instanceof Frame) {
                 Frame frame = (Frame) entry.value;
-                pinned = frame.isPinned();
+                pinned = !frame.isReplaceable(); // pinned, or owned by a running statement (no-steal)
             }
             
             if (!pinned && entry.getAccessCount() < k) {
@@ -167,7 +167,7 @@ public class LRUCache<K,V> {
                 boolean pinned = false;
                 if (entry.value instanceof Frame) {
                     Frame frame = (Frame) entry.value;
-                    pinned = frame.isPinned();
+                    pinned = !frame.isReplaceable(); // pinned, or owned by a running statement (no-steal)
                 }
                 
                 if (!pinned) {

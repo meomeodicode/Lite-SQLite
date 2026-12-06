@@ -5,6 +5,8 @@ import lite.sqlite.server.storage.Page;
 import lite.sqlite.server.storage.buffer.BufferPool;
 import lite.sqlite.server.storage.table.RecordId;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,11 +25,13 @@ public class SlottedRecordPage {
     
     private final Page page;
     private final Schema schema;
-    private final Block blockId;       
-    private final BufferPool bufferPool; 
-    
+    private final Block blockId;
+    private final BufferPool bufferPool;
+    private final PageLog log;
+
     /**
-     * Creates a record page view over a physical page and initializes page metadata when empty.
+     * Creates a record page view without a log: changes only mark the block dirty. For reads and for
+     * unit tests; the engine's write paths use the constructor that takes a {@link PageLog}.
      *
      * @param page backing page bytes
      * @param schema schema used for record serialization
@@ -35,11 +39,23 @@ public class SlottedRecordPage {
      * @param bufferPool buffer pool used for dirty tracking
      */
     public SlottedRecordPage(Page page, Schema schema, Block blockId, BufferPool bufferPool) {
+        this(page, schema, blockId, bufferPool, null);
+    }
+
+    /**
+     * Creates a record page view whose every change is logged through {@code log} before it
+     * counts: each successful insert, update or delete appends one record and stamps the page with
+     * that record's LSN (D-019). The log also marks the block dirty and owned by its statement.
+     *
+     * @param log the running statement's log, or null for no logging
+     */
+    public SlottedRecordPage(Page page, Schema schema, Block blockId, BufferPool bufferPool, PageLog log) {
         this.page = page;
         this.schema = schema;
         this.blockId = blockId;
         this.bufferPool = bufferPool;
-        
+        this.log = log;
+
         if (getRecordCount() == 0) {
             setFreeSpacePointer(Page.PAGE_SIZE);
             setRecordCount(0);
@@ -73,9 +89,9 @@ public class SlottedRecordPage {
             
             page.setInt(slotOffset + SLOT_OFFSET, recordOffset);
             page.setInt(slotOffset + SLOT_LENGTH, recordLength);
-            
+
             setRecordCount(recordCount + 1);
-            markDirty(); 
+            recordChange(PageLog.Op.INSERT, recordCount, recordData);
             return true;
         }
 
@@ -156,7 +172,7 @@ public class SlottedRecordPage {
         if (newLength <= currentLength) {
             page.write(currentOffset, newRecordData);
             page.setInt(slotOffset + SLOT_LENGTH, newLength);
-            markDirty(); // ✅ Fixed: use our own method
+            recordChange(PageLog.Op.UPDATE, slot, newRecordData);
             return true;
         }
         else {
@@ -166,7 +182,7 @@ public class SlottedRecordPage {
                 setFreeSpacePointer(newOffset);
                 page.setInt(slotOffset + SLOT_OFFSET, newOffset);
                 page.setInt(slotOffset + SLOT_LENGTH, newLength);
-                markDirty(); 
+                recordChange(PageLog.Op.UPDATE, slot, newRecordData);
                 return true;
             }
             else if (getFragmentationRatio() >= 0.2) {
@@ -177,7 +193,7 @@ public class SlottedRecordPage {
                     setFreeSpacePointer(newOffset);
                     page.setInt(slotOffset + SLOT_OFFSET, newOffset);
                     page.setInt(slotOffset + SLOT_LENGTH, newLength);
-                    markDirty(); 
+                    recordChange(PageLog.Op.UPDATE, slot, newRecordData);
                     return true;
                 }
                 else {
@@ -209,7 +225,7 @@ public class SlottedRecordPage {
         if (shouldCompact()) {
             compactPage();
         }
-        markDirty(); 
+        recordChange(PageLog.Op.DELETE, slot, null);
         return true;
     }
     
@@ -315,6 +331,24 @@ public class SlottedRecordPage {
         page.setInt(FREE_POINTER_OFFSET, pointer);
     }
     
+    /**
+     * Ends a successful change. With a log: append the change record (which also marks the block
+     * dirty and owned by the statement) and stamp the page with its LSN, so the pool can keep the
+     * WAL rule. Without one: only mark the block dirty.
+     */
+    private void recordChange(PageLog.Op op, int slot, byte[] rowBytes) {
+        if (log == null) {
+            markDirty();
+            return;
+        }
+        try {
+            long lsn = log.logChange(blockId, op, slot, rowBytes);
+            page.setLong(Page.PAGE_LSN_OFFSET, lsn);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot log " + op + " at " + blockId + " slot " + slot, e);
+        }
+    }
+
     /**
      * Marks the owning block as dirty in the buffer pool.
      */

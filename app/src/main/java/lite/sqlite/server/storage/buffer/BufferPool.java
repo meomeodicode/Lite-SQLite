@@ -2,7 +2,9 @@ package lite.sqlite.server.storage.buffer;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 
@@ -18,11 +20,19 @@ public class BufferPool {
     private final FileManager fManager;
     private final LRUCache<Block, Frame> cache;
     private final Deque<Frame> freeFrames;
-    private final ReentrantReadWriteLock lock; 
+    private final ReentrantReadWriteLock lock;
+    private final LogForcer wal;
 
+    /** A pool without a log: the WAL rule is a no-op. For tools and unit tests. */
     public BufferPool(int poolCapacity, FileManager fManager) {
+        this(poolCapacity, fManager, LogForcer.NONE);
+    }
+
+    /** A pool that forces {@code wal} up to a page's pageLSN before writing the page (WAL rule). */
+    public BufferPool(int poolCapacity, FileManager fManager, LogForcer wal) {
         this.poolCapacity = poolCapacity;
         this.fManager = fManager;
+        this.wal = wal;
         this.cache = new LRUCache<>(poolCapacity, 2); 
         this.freeFrames = new ArrayDeque<>(poolCapacity);
         this.lock = new ReentrantReadWriteLock();
@@ -42,10 +52,12 @@ public class BufferPool {
                 return frame.getPage();
             }
             
-            frame = allocateFrame();
+            // Read before taking a frame: if the read throws, the pool has lost no frame and
+            // evicted no page.
             Page page = new Page();
             fManager.read(block, page);
-            frame.setBlockId(block); 
+            frame = allocateFrame();
+            frame.setBlockId(block);
             frame.setPage(page);
             frame.pin();
             cache.put(block, frame);
@@ -73,22 +85,33 @@ public class BufferPool {
         lock.readLock().lock();
         try {
             Frame frame = cache.get(blockId);
-            if (frame != null && frame.isDirty()) {
-                fManager.write(blockId, frame.getPage());
+            if (frame != null && frame.isDirty() && !frame.isOwned()) {
+                writePage(blockId, frame.getPage());
                 frame.setDirty(false);
             }
         } finally {
             lock.readLock().unlock();
         }
     }
+
+    /**
+     * The only path from the pool to a data file. WAL rule (FR-008): the log is durable up to the
+     * page's last change before the page is written, so a page on disk never shows a change the log
+     * could lose. A page that no logged change touched has pageLSN 0, and the force is a no-op.
+     */
+    private void writePage(Block block, Page page) throws IOException {
+        wal.forceUpTo(page.getLong(Page.PAGE_LSN_OFFSET));
+        fManager.write(block, page);
+    }
     
     public void flushAll() throws IOException {
         lock.writeLock().lock();
         try {
             cache.forEachValue(frame -> {
-                if (frame.isDirty()) {
+                // No-steal: a running statement's pages wait for its commit (or are dropped by abort).
+                if (frame.isDirty() && !frame.isOwned()) {
                     try {
-                        fManager.write(frame.getBlockId(), frame.getPage());
+                        writePage(frame.getBlockId(), frame.getPage());
                         frame.setDirty(false);
                     } catch (IOException e) {
                         throw new RuntimeException("Failed to flush frame", e);
@@ -119,26 +142,92 @@ public class BufferPool {
         }
     }
 
+    /**
+     * Marks {@code block} dirty and owned by {@code statementId}: it now holds that statement's
+     * uncommitted changes. The frame stays owned until {@link #releaseOwnership} (commit) or
+     * {@link #discard} (abort). The block must be cached, as it is while the statement has it pinned.
+     */
+    public void markDirty(Block block, long statementId) {
+        lock.writeLock().lock();
+        try {
+            Frame frame = cache.get(block);
+            if (frame == null) {
+                throw new IllegalStateException("block " + block + " is not in the buffer pool");
+            }
+            if (frame.isOwned() && frame.getOwner() != statementId) {
+                throw new IllegalStateException("block " + block + " is owned by statement " + frame.getOwner());
+            }
+            frame.setDirty(true);
+            frame.setOwner(statementId);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** Commit: the statement's frames keep their changes (still dirty) but are no longer owned. */
+    public void releaseOwnership(long statementId) {
+        lock.writeLock().lock();
+        try {
+            cache.forEachValue(frame -> {
+                if (frame.getOwner() == statementId) {
+                    frame.setOwner(Frame.NO_OWNER);
+                }
+            });
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Abort (D-020): drops every frame the statement owns without writing it. Under no-steal its
+     * changes never reached disk, and every committed change was flushed at its commit (D-015), so
+     * the next read of the block loads exactly the state before the statement. Returns the number of
+     * frames dropped.
+     */
+    public int discard(long statementId) {
+        lock.writeLock().lock();
+        try {
+            List<Frame> owned = new ArrayList<>();
+            cache.forEachValue(frame -> {
+                if (frame.getOwner() == statementId) {
+                    owned.add(frame);
+                }
+            });
+            for (Frame frame : owned) {
+                cache.remove(frame.getBlockId());
+                frame.reset();
+                freeFrames.push(frame);
+            }
+            return owned.size();
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
     private Frame allocateFrame() throws IOException {
         
         if (!freeFrames.isEmpty()) {
             return freeFrames.pop();
         }
         
+        // evict() skips pinned frames and frames a running statement owns (no-steal).
         Object[] victim = cache.evict();
-        if (victim != null) {
-            Block victimBlock = (Block) victim[0];
-            Frame victimFrame = (Frame) victim[1];
-            markDirtyBlock(victimBlock);
-            if (victimFrame.isDirty()) {
-                fManager.write(victimBlock, victimFrame.getPage());
-                victimFrame.setDirty(true);
-            }
-            victimFrame.reset();
-            return victimFrame;
+        if (victim == null) {
+            throw new StatementTooLargeException(poolCapacity);
         }
-        
-        throw new RuntimeException("No unpinned frames available");
+        Block victimBlock = (Block) victim[0];
+        Frame victimFrame = (Frame) victim[1];
+        if (victimFrame.isDirty()) {
+            try {
+                writePage(victimBlock, victimFrame.getPage());
+            } catch (IOException | RuntimeException e) {
+                // evict() already took it out of the cache: put it back, or its change is lost.
+                cache.put(victimBlock, victimFrame);
+                throw e;
+            }
+        }
+        victimFrame.reset();
+        return victimFrame;
     }
     
     public double getHitRatio() {

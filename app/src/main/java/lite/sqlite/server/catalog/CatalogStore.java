@@ -7,12 +7,8 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.CRC32C;
@@ -20,6 +16,9 @@ import java.util.zip.CRC32C;
 import lite.sqlite.server.catalog.Catalog.ColumnDef;
 import lite.sqlite.server.catalog.Catalog.IndexDef;
 import lite.sqlite.server.catalog.Catalog.TableDef;
+import lite.sqlite.server.storage.io.FileIO;
+import lite.sqlite.server.storage.io.FileIOProvider;
+import lite.sqlite.server.storage.io.RandomAccessFileIO;
 import lite.sqlite.server.storage.record.DataType;
 
 /**
@@ -34,7 +33,8 @@ import lite.sqlite.server.storage.record.DataType;
 public class CatalogStore {
 
     static final int MAGIC = 0x4C534354; // "LSCT"
-    static final short VERSION = 1;
+    /** v2 (T0.3): table pages carry a CRC32C, so v1 directories are refused instead of misread. */
+    static final short VERSION = 2;
     private static final int HEADER_BYTES = 4 + 2 + 4;
     private static final int CRC_BYTES = 4;
 
@@ -44,15 +44,26 @@ public class CatalogStore {
     private final Path file;
     private final Path tmp;
     private final Runnable beforeRename;
+    private final FileIOProvider io;
 
     public CatalogStore(Path dir) {
-        this(dir, () -> {});
+        this(dir, RandomAccessFileIO.PROVIDER);
+    }
+
+    /** Every catalog byte goes through {@code io}, so a {@code SimulatedDisk} can cut the power mid-save (T0.3, D-012). */
+    public CatalogStore(Path dir, FileIOProvider io) {
+        this(dir, io, () -> {});
     }
 
     /** beforeRename runs after the temp file is durable and before the switch; tests use it to simulate a crash. */
     CatalogStore(Path dir, Runnable beforeRename) {
+        this(dir, RandomAccessFileIO.PROVIDER, beforeRename);
+    }
+
+    CatalogStore(Path dir, FileIOProvider io, Runnable beforeRename) {
         this.file = dir.resolve("catalog.dat");
         this.tmp = dir.resolve("catalog.tmp");
+        this.io = io;
         this.beforeRename = beforeRename;
     }
 
@@ -60,28 +71,33 @@ public class CatalogStore {
         if (Files.notExists(file)) {
             return new Catalog(List.of());
         }
-        return decode(Files.readAllBytes(file));
+        byte[] bytes;
+        try (FileIO in = io.open(file)) {
+            long size = in.size();
+            if (size > Integer.MAX_VALUE) {
+                throw new CatalogCorruptException("catalog too large: " + size + " bytes");
+            }
+            ByteBuffer buffer = ByteBuffer.allocate((int) size);
+            while (buffer.hasRemaining() && in.read(buffer.position(), buffer) >= 0) {
+                // read until full or end of file
+            }
+            bytes = buffer.array();
+        }
+        return decode(bytes);
     }
 
     public void save(Catalog catalog) throws IOException {
         byte[] bytes = encode(catalog);
 
-        try (FileChannel channel = FileChannel.open(tmp,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) {
-                channel.write(buffer);
-            }
-            channel.force(true);
+        try (FileIO out = io.open(tmp)) {
+            out.truncate(0);
+            out.write(0, ByteBuffer.wrap(bytes));
+            out.force(); // data durable before the rename publishes it (D-004)
         }
 
         beforeRename.run();
 
-        try {
-            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
-        }
+        io.replace(tmp, file);
     }
 
     static byte[] encode(Catalog catalog) throws IOException {

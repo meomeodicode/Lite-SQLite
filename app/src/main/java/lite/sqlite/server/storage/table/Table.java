@@ -14,6 +14,7 @@ import lite.sqlite.server.storage.buffer.BufferPool;
 import lite.sqlite.server.storage.filemanager.FileManager;
 import lite.sqlite.server.storage.index.TableIndex;
 import lite.sqlite.server.storage.record.DataType;
+import lite.sqlite.server.storage.record.PageLog;
 import lite.sqlite.server.storage.record.Record;
 import lite.sqlite.server.storage.record.SlottedRecordPage;
 import lite.sqlite.server.storage.record.SlottedRecordPage.RecordWithSlot;
@@ -151,6 +152,14 @@ public class Table implements Iterable<Record> {
 
         this.indexes = rebuiltIndexes;
     }
+
+    /**
+     * After a statement aborted (D-020): its pages are back to the pre-statement state, but an
+     * INSERT may already have put its key in an index. Rebuild every index from the heap.
+     */
+    public void abortCleanup() throws IOException {
+        rebuildIndexes();
+    }
     
     /**
      * Scans existing records and inserts eligible values into a newly created index.
@@ -211,13 +220,23 @@ public class Table implements Iterable<Record> {
      * @throws IOException when page operations fail
      */
     public RecordId insertRecord(Record record) throws IOException {
+        return insertRecord(record, null);
+    }
+
+    /**
+     * Inserts a record, logging the page change through {@code log} (the running statement), and
+     * updates all applicable indexes.
+     *
+     * @param log the statement's log, or null to change the page without logging
+     */
+    public RecordId insertRecord(Record record, PageLog log) throws IOException {
         Block block = fileManager.searchForInsertableBlock(this, record.getValues());
         if (block == null) {
             block = fileManager.append(getFileName());
         }
 
         Page page = bufferPool.pinBlock(block);
-        SlottedRecordPage recordPage = new SlottedRecordPage(page, getSchema(), block, bufferPool);
+        SlottedRecordPage recordPage = new SlottedRecordPage(page, getSchema(), block, bufferPool, log);
         
         try {
             if (!indexes.isEmpty()) {

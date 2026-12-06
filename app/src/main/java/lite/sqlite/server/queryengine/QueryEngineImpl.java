@@ -4,10 +4,8 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -43,6 +41,7 @@ import lite.sqlite.server.scan.RORecordScan;
 import lite.sqlite.server.scan.RORecordScanImpl;
 import lite.sqlite.server.storage.Block;
 import lite.sqlite.server.storage.BasicFileManager;
+import lite.sqlite.server.storage.io.FileIO;
 import lite.sqlite.server.storage.io.FileIOProvider;
 import lite.sqlite.server.storage.io.RandomAccessFileIO;
 import lite.sqlite.server.storage.Page;
@@ -55,6 +54,8 @@ import lite.sqlite.server.storage.record.Record;
 import lite.sqlite.server.storage.record.Schema;
 import lite.sqlite.server.storage.record.SlottedRecordPage;
 import lite.sqlite.server.storage.record.SlottedRecordPage.RecordWithSlot;
+import lite.sqlite.server.wal.StatementContext;
+import lite.sqlite.server.wal.WalWriter;
 
 
 public class QueryEngineImpl implements QueryEngine {
@@ -63,8 +64,14 @@ public class QueryEngineImpl implements QueryEngine {
     private final File dbDirectory;
     private final BufferPool bufferPool;
     private final BasicFileManager fileManager;
+    private final FileIOProvider io;
     private final EventEmitter eventEmitter;
     private final CatalogStore catalogStore;
+    /**
+     * The write-ahead log; every INSERT, UPDATE and DELETE commits through it (slice A). Set once,
+     * at the end of the constructor; not final only because the pool's WAL-rule callback reads it.
+     */
+    private WalWriter wal;
 
     /** B+tree max degree for new indexes; stored per index in the catalog, so changing it never affects old ones. */
     static final int DEFAULT_MAX_DEGREE = 100;
@@ -107,9 +114,39 @@ public class QueryEngineImpl implements QueryEngine {
         this.dbDirectory = dbDirectory;
         this.eventEmitter = Objects.requireNonNull(eventEmitter, "eventEmitter must not be null");
         this.catalogStore = Objects.requireNonNull(catalogStore, "catalogStore must not be null");
-        this.fileManager = new BasicFileManager(dbDirectory, null, Objects.requireNonNull(io, "io must not be null"));
-        this.bufferPool = new BufferPool(50, fileManager);
+        this.io = Objects.requireNonNull(io, "io must not be null");
+        this.fileManager = new BasicFileManager(dbDirectory, null, io);
+        // The WAL rule goes through the log, which opens only after the catalog (below). Until then
+        // no page carries a logged change (pageLSN 0); a page that did would be a bug, so fail loudly.
+        this.bufferPool = new BufferPool(50, fileManager, lsn -> {
+            WalWriter log = this.wal;
+            if (log != null) {
+                log.forceUpTo(lsn);
+            } else if (lsn > 0) {
+                throw new IllegalStateException("page with pageLSN " + lsn + " written before the WAL is open");
+            }
+        });
         loadCatalog();
+        // After the catalog: a catalog that fails closed must leave the directory untouched (D-007).
+        try {
+            this.wal = WalWriter.open(io, dbDirectory.toPath().resolve(WalWriter.FILE_NAME));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot open the write-ahead log in " + dbDirectory, e);
+        }
+    }
+
+    /**
+     * Ends a failed write statement (D-020): drops the pages it changed and rebuilds the table's
+     * indexes from the restored heap. A failure here is reported with the statement's own error, so
+     * it is printed rather than thrown.
+     */
+    private void abort(StatementContext statement, Table table) {
+        statement.abort();
+        try {
+            table.abortCleanup();
+        } catch (IOException | RuntimeException e) {
+            System.err.println("Index rebuild after abort failed for " + table.getTableName() + ": " + e.getMessage());
+        }
     }
 
     private void loadCatalog() {
@@ -532,8 +569,8 @@ public class QueryEngineImpl implements QueryEngine {
                     return TableDto.forError("Cannot create table '" + tableName + "': " + tableFile
                             + " exists with data but has no catalog entry; inspect or remove it by hand");
                 }
-                try (FileChannel channel = FileChannel.open(tableFile, StandardOpenOption.WRITE)) {
-                    channel.truncate(0);
+                try (FileIO orphan = io.open(tableFile)) {
+                    orphan.truncate(0);
                 }
             }
 
@@ -642,18 +679,26 @@ public class QueryEngineImpl implements QueryEngine {
             }
             
             Record record = new Record(recordData);
-            
-            table.insertRecord(record);
-            
+
+            StatementContext statement = new StatementContext(wal, bufferPool);
+            try {
+                table.insertRecord(record, statement);
+                statement.commit(); // the commit point: COMMIT record forced (FR-002)
+            } catch (Exception e) {
+                abort(statement, table);
+                throw e;
+            }
+            // D-015: pages still go to disk at every commit until slice B adds recovery.
             bufferPool.flushAll();
             emitMutationResultEvent(tableName, MutationOperation.INSERT, 1);
-            
+
             return TableDto.forUpdateResult(1);
         } catch (Exception e) {
             e.printStackTrace(); // Print stack trace for better debugging
             return TableDto.forError("Error inserting record: " + e.getMessage());
         }
     }
+
 
     /**
      * Updates records that satisfy the command predicate.
@@ -694,43 +739,52 @@ public class QueryEngineImpl implements QueryEngine {
             String filename = table.getTableName() + ".tbl";
             int blockCount = fileManager.getBlockCount(filename);
 
-            for (int blockNum = 0; blockNum < blockCount; blockNum++) {
-                Block block = new Block(filename, blockNum);
-                Page page = bufferPool.pinBlock(block);
+            StatementContext statement = new StatementContext(wal, bufferPool);
+            try {
+                for (int blockNum = 0; blockNum < blockCount; blockNum++) {
+                    Block block = new Block(filename, blockNum);
+                    Page page = bufferPool.pinBlock(block);
 
-                try {
-                    SlottedRecordPage recordPage = new SlottedRecordPage(page, schema, block, bufferPool);
-                    List<RecordWithSlot> records = recordPage.getAllRecords();
+                    try {
+                        SlottedRecordPage recordPage = new SlottedRecordPage(page, schema, block, bufferPool, statement);
+                        List<RecordWithSlot> records = recordPage.getAllRecords();
 
-                    for (RecordWithSlot recordWithSlot : records) {
-                        Object[] currentValues = recordWithSlot.getRecord();
-                        Record currentRecord = new Record(currentValues);
+                        for (RecordWithSlot recordWithSlot : records) {
+                            Object[] currentValues = recordWithSlot.getRecord();
+                            Record currentRecord = new Record(currentValues);
 
-                        if (!matchesPredicate(schema, currentRecord, updateData.getPredicate())) {
-                            continue;
+                            if (!matchesPredicate(schema, currentRecord, updateData.getPredicate())) {
+                                continue;
+                            }
+
+                            Object[] updatedValues = Arrays.copyOf(currentValues, currentValues.length);
+                            for (int i = 0; i < columnIndexes.size(); i++) {
+                                int columnIndex = columnIndexes.get(i);
+                                DataType targetType = schema.getColumn(columnIndex).getType();
+                                updatedValues[columnIndex] = convertValueToSchemaType(values.get(i), targetType);
+                            }
+
+                            if (!recordPage.update(recordWithSlot.getSlot(), updatedValues)) {
+                                abort(statement, table);
+                                return TableDto.forError(
+                                    "Unable to update record at block " + blockNum + ", slot " + recordWithSlot.getSlot()
+                                );
+                            }
+                            affectedRows++;
                         }
-
-                        Object[] updatedValues = Arrays.copyOf(currentValues, currentValues.length);
-                        for (int i = 0; i < columnIndexes.size(); i++) {
-                            int columnIndex = columnIndexes.get(i);
-                            DataType targetType = schema.getColumn(columnIndex).getType();
-                            updatedValues[columnIndex] = convertValueToSchemaType(values.get(i), targetType);
-                        }
-
-                        if (!recordPage.update(recordWithSlot.getSlot(), updatedValues)) {
-                            return TableDto.forError(
-                                "Unable to update record at block " + blockNum + ", slot " + recordWithSlot.getSlot()
-                            );
-                        }
-                        affectedRows++;
+                    } finally {
+                        bufferPool.unpinBlock(block);
                     }
-                } finally {
-                    bufferPool.unpinBlock(block);
                 }
-            }
 
-            table.rebuildIndexes();
-            bufferPool.flushAll();
+                // Before the commit: a unique index the new values break fails the statement (D-010 gap closed by D-020).
+                table.rebuildIndexes();
+                statement.commit();
+            } catch (Exception e) {
+                abort(statement, table);
+                throw e;
+            }
+            bufferPool.flushAll(); // D-015
             emitMutationResultEvent(tableName, MutationOperation.UPDATE, affectedRows);
             return TableDto.forUpdateResult(affectedRows);
         } catch (Exception e) {
@@ -763,31 +817,38 @@ public class QueryEngineImpl implements QueryEngine {
             String filename = table.getTableName() + ".tbl";
             int blockCount = fileManager.getBlockCount(filename);
 
-            for (int blockNum = 0; blockNum < blockCount; blockNum++) {
-                Block block = new Block(filename, blockNum);
-                Page page = bufferPool.pinBlock(block);
+            StatementContext statement = new StatementContext(wal, bufferPool);
+            try {
+                for (int blockNum = 0; blockNum < blockCount; blockNum++) {
+                    Block block = new Block(filename, blockNum);
+                    Page page = bufferPool.pinBlock(block);
 
-                try {
-                    SlottedRecordPage recordPage = new SlottedRecordPage(page, schema, block, bufferPool);
-                    List<RecordWithSlot> records = recordPage.getAllRecords();
+                    try {
+                        SlottedRecordPage recordPage = new SlottedRecordPage(page, schema, block, bufferPool, statement);
+                        List<RecordWithSlot> records = recordPage.getAllRecords();
 
-                    for (RecordWithSlot recordWithSlot : records) {
-                        Record currentRecord = new Record(recordWithSlot.getRecord());
-                        if (!matchesPredicate(schema, currentRecord, predicate)) {
-                            continue;
+                        for (RecordWithSlot recordWithSlot : records) {
+                            Record currentRecord = new Record(recordWithSlot.getRecord());
+                            if (!matchesPredicate(schema, currentRecord, predicate)) {
+                                continue;
+                            }
+
+                            if (recordPage.delete(recordWithSlot.getSlot())) {
+                                affectedRows++;
+                            }
                         }
-
-                        if (recordPage.delete(recordWithSlot.getSlot())) {
-                            affectedRows++;
-                        }
+                    } finally {
+                        bufferPool.unpinBlock(block);
                     }
-                } finally {
-                    bufferPool.unpinBlock(block);
                 }
-            }
 
-            table.rebuildIndexes();
-            bufferPool.flushAll();
+                table.rebuildIndexes();
+                statement.commit();
+            } catch (Exception e) {
+                abort(statement, table);
+                throw e;
+            }
+            bufferPool.flushAll(); // D-015
             emitMutationResultEvent(tableName, MutationOperation.DELETE, affectedRows);
             return TableDto.forUpdateResult(affectedRows);
         } catch (Exception e) {
@@ -860,6 +921,7 @@ public class QueryEngineImpl implements QueryEngine {
         try {
             bufferPool.flushAll();
             fileManager.close();
+            wal.close();
         } catch (IOException e) {
             throw new RuntimeException("Failed to close query engine resources", e);
         }

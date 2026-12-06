@@ -54,6 +54,32 @@ public final class SimulatedDisk implements FileIOProvider {
         return new Handle(state);
     }
 
+    /**
+     * Renames {@code from} over {@code to}. Simplification: the rename itself is durable at once
+     * (the D-004 directory-fsync gap is not modelled). The file's unforced writes travel with it,
+     * so a crash after renaming an unforced file leaves {@code to} without that data: the classic
+     * "rename before fsync" bug, which the catalog's force exists to prevent.
+     */
+    @Override
+    public synchronized void replace(Path from, Path to) throws IOException {
+        checkPower();
+        Path fromKey = from.toAbsolutePath().normalize();
+        Path toKey = to.toAbsolutePath().normalize();
+        FileState target = files.remove(toKey);
+        if (target != null) {
+            target.closeDurable();
+        }
+        FileState moving = files.remove(fromKey);
+        if (moving != null) {
+            moving.closeDurable();
+        }
+        java.nio.file.Files.move(fromKey, toKey, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        if (moving != null) {
+            moving.reopenAt(toKey);
+            files.put(toKey, moving);
+        }
+    }
+
     /** Power loss: every unforced write is gone, and every later operation through this disk fails. */
     public synchronized void crash() throws IOException {
         for (FileState state : files.values()) {
@@ -107,7 +133,7 @@ public final class SimulatedDisk implements FileIOProvider {
 
     /** One file's two layers; outlives handles, the way the page cache outlives a close. */
     private final class FileState {
-        final Path path;
+        Path path;
         final List<Pending> pending = new ArrayList<>();
         RandomAccessFile durable;
 
@@ -169,6 +195,30 @@ public final class SimulatedDisk implements FileIOProvider {
             }
         }
 
+        /**
+         * Simplification: a truncate reaches the durable layer at once, and drops unforced bytes
+         * past {@code size}. Fine for the orphan reuse in CREATE TABLE, whose bytes are all zero.
+         */
+        void truncate(long size) throws IOException {
+            List<Pending> kept = new ArrayList<>();
+            for (Pending p : pending) {
+                if (p.position < size) {
+                    int length = (int) Math.min(p.bytes.length, size - p.position);
+                    kept.add(new Pending(p.position, java.util.Arrays.copyOf(p.bytes, length)));
+                }
+            }
+            pending.clear();
+            pending.addAll(kept);
+            if (durable.length() > size) {
+                durable.setLength(size);
+            }
+        }
+
+        void reopenAt(Path newPath) throws IOException {
+            this.path = newPath;
+            this.durable = new RandomAccessFile(newPath.toFile(), "rw");
+        }
+
         void closeDurable() throws IOException {
             durable.close();
         }
@@ -210,6 +260,14 @@ public final class SimulatedDisk implements FileIOProvider {
             synchronized (SimulatedDisk.this) {
                 checkPower();
                 state.force();
+            }
+        }
+
+        @Override
+        public void truncate(long size) throws IOException {
+            synchronized (SimulatedDisk.this) {
+                checkPower();
+                state.truncate(size);
             }
         }
 

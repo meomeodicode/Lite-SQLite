@@ -59,7 +59,11 @@ public class BasicFileManager implements FileManager {
             page.contents().clear(); // Reset buffer position
             file.read(position, page.contents());
             page.contents().rewind(); // Reset for reading
-            
+            // Every page from disk passes here, whatever its type, so this is the one place the check cannot be skipped (T0.3).
+            if (!page.verifyChecksum()) {
+                throw new CorruptPageException(blockId);
+            }
+
         } catch (IOException e) {
             throw new RuntimeException("Cannot read block " + blockId, e);
         }
@@ -70,6 +74,7 @@ public class BasicFileManager implements FileManager {
         try {
             FileIO file = getFile(blockId.getFileName());
             long position = (long) blockId.getBlockNum() * Page.PAGE_SIZE;
+            page.stampChecksum(); // the twin of the verify in read (T0.3)
             page.contents().rewind(); // Reset buffer for writing
             file.write(position, page.contents());
         } catch (IOException e) {
@@ -177,7 +182,9 @@ public class BasicFileManager implements FileManager {
                     return block;
                 }
             } catch (Exception e) {
-                throw new RuntimeException("Cannot inspect block while searching insertable block: " + block, e);
+                // The statement's error shows only this message, so it must carry the cause.
+                throw new RuntimeException("Cannot inspect block while searching insertable block: " + block
+                        + ": " + e.getMessage(), e);
             }
         }
 
@@ -193,4 +200,4 @@ public class BasicFileManager implements FileManager {
             }
         });
     }
-}
+}

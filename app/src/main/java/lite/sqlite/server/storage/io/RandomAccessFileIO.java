@@ -56,6 +56,11 @@ public final class RandomAccessFileIO implements FileIO {
     }
 
     @Override
+    public void truncate(long size) throws IOException {
+        channel.truncate(size);
+    }
+
+    @Override
     public void close() throws IOException {
         file.close();
     }

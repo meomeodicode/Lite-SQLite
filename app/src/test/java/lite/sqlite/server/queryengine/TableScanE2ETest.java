@@ -1,13 +1,13 @@
 package lite.sqlite.server.queryengine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -19,6 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import lite.sqlite.cli.TableDto;
 import lite.sqlite.server.storage.Page;
+import lite.sqlite.testing.PageDamage;
 
 /**
  * Slice 2.5: the full-table scan must visit every block, not stop at the first empty one
@@ -94,10 +95,9 @@ class TableScanE2ETest {
         }
         engine.close();
 
-        // Damage block 1: point its first slot past the end of the page.
-        // Slot directory starts after the 32-byte page header; each slot is (offset:int, length:int).
+        // Damage block 1 but keep its checksum valid (T0.3), so this still tests the decode path.
         byte[] bytes = Files.readAllBytes(tbl);
-        ByteBuffer.wrap(bytes).putInt(Page.PAGE_SIZE + 32, Page.PAGE_SIZE + 1000);
+        PageDamage.breakFirstSlot(bytes, 1);
         Files.write(tbl, bytes);
 
         engine = new QueryEngineImpl(dbDirectory);
@@ -106,5 +106,10 @@ class TableScanE2ETest {
         assertNotNull(select.getErrorMessage(), "a damaged block must surface as an error, got "
                 + (select.getRows() == null ? "no rows" : select.getRows().size() + " rows"));
         assertTrue(select.getErrorMessage().contains("t.tbl"), "error should name the file: " + select.getErrorMessage());
+        assertFalse(select.getErrorMessage().contains("corrupt page"),
+                "the checksum must accept this page, or the decode path is not tested: " + select.getErrorMessage());
+        assertTrue(select.getErrorMessage().contains("block 1 of t.tbl")
+                && select.getErrorMessage().contains("page boundary"),
+                "error should come from decoding block 1: " + select.getErrorMessage());
     }
 }

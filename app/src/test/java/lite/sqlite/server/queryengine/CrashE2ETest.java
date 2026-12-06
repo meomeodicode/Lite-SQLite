@@ -48,7 +48,19 @@ class CrashE2ETest {
     }
 
     private QueryEngineImpl onSimulatedDisk() {
-        return new QueryEngineImpl(dbDirectory, new NoOpEventEmitter(), new CatalogStore(dbDirectory.toPath()), disk);
+        // T0.3: the catalog goes through the simulated disk too, so the crash hits every file at once.
+        return new QueryEngineImpl(dbDirectory, new NoOpEventEmitter(), new CatalogStore(dbDirectory.toPath(), disk), disk);
+    }
+
+    @Test
+    @DisplayName("CREATE TABLE that returned: the table is queryable after a power loss")
+    void createdTableIsQueryableAfterPowerLoss() throws Exception {
+        QueryEngineImpl engine = onSimulatedDisk();
+        assertNull(engine.doUpdate("CREATE TABLE t (id INTEGER, name VARCHAR(20))").getErrorMessage());
+
+        QueryEngineImpl after = powerLossAndReopen();
+
+        assertEquals(List.of(), after.doQuery("SELECT * FROM t").getRows());
     }
 
     private QueryEngineImpl powerLossAndReopen() throws Exception {

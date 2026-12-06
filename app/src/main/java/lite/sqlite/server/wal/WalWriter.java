@@ -1,0 +1,130 @@
+package lite.sqlite.server.wal;
+
+import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.file.Path;
+
+import lite.sqlite.server.storage.buffer.LogForcer;
+import lite.sqlite.server.storage.io.FileIO;
+import lite.sqlite.server.storage.io.FileIOProvider;
+
+/**
+ * Appends records to {@code wal.log}. {@link #append} only buffers; {@link #forceUpTo} writes the
+ * buffered tail and makes it durable with one fsync. LSN = byte offset just past a record (D-018),
+ * so "durable up to lsn" is one comparison.
+ *
+ * <p>Fail-stop: after a write or fsync fails, every later call throws. Bytes that failed to sync
+ * may still sit in the OS page cache and reach disk with a later, successful fsync, which would make
+ * a statement the client saw fail look committed. Postgres panics for the same reason ("fsyncgate",
+ * 2018). Recovery is a restart.
+ */
+public final class WalWriter implements LogForcer, Closeable {
+
+    public static final String FILE_NAME = "wal.log";
+
+    private final FileIO file;
+    private final ByteArrayOutputStream tail = new ByteArrayOutputStream();
+    /** Offset where the buffered tail will be written; everything before it was written. */
+    private long writtenEnd;
+    private long appendedLsn;
+    private long durableLsn;
+    private long nextStatementId;
+    private IOException failure;
+
+    private WalWriter(FileIO file, long end, long nextStatementId) {
+        this.file = file;
+        this.writtenEnd = end;
+        this.appendedLsn = end;
+        this.durableLsn = end;
+        this.nextStatementId = nextStatementId;
+    }
+
+    /**
+     * Opens or creates the log. Cuts a torn tail (D-021), appends after the last intact record, and
+     * continues statement ids after the highest one in the log, so ids stay unique across restarts
+     * (research R-6).
+     */
+    public static WalWriter open(FileIOProvider io, Path walFile) throws IOException {
+        FileIO file = io.open(walFile);
+        try {
+            WalReader.Result existing = WalReader.read(file);
+            long maxId = 0;
+            for (WalEntry e : existing.entries()) {
+                maxId = Math.max(maxId, e.record().statementId());
+            }
+            // D-021: a crash can leave half a record at the end. The reader stops there, so anything
+            // appended after it would never be read again. Cut it, and make the cut durable before
+            // the first new record can land.
+            long validEnd = existing.validEnd();
+            if (file.size() > validEnd) {
+                file.truncate(validEnd);
+                file.force();
+            }
+            return new WalWriter(file, validEnd, maxId + 1);
+        } catch (IOException | RuntimeException e) {
+            file.close();
+            throw e;
+        }
+    }
+
+    /** A fresh id for the next statement. */
+    public synchronized long nextStatementId() {
+        return nextStatementId++;
+    }
+
+    /** Buffers {@code record}; returns its LSN. Not durable until {@link #forceUpTo} covers it. */
+    public synchronized long append(WalRecord record) throws IOException {
+        checkUsable();
+        byte[] bytes = WalCodec.encode(record);
+        tail.write(bytes, 0, bytes.length);
+        appendedLsn += bytes.length;
+        return appendedLsn;
+    }
+
+    /** Writes the buffered tail and fsyncs once, unless {@code lsn} is already durable. */
+    @Override
+    public synchronized void forceUpTo(long lsn) throws IOException {
+        if (lsn <= durableLsn) {
+            return;
+        }
+        checkUsable();
+        if (lsn > appendedLsn) {
+            throw new IllegalArgumentException("LSN " + lsn + " was never appended (last " + appendedLsn + ")");
+        }
+        try {
+            if (tail.size() > 0) {
+                byte[] bytes = tail.toByteArray();
+                file.write(writtenEnd, ByteBuffer.wrap(bytes));
+                writtenEnd += bytes.length;
+                tail.reset();
+            }
+            file.force();
+            durableLsn = writtenEnd;
+        } catch (IOException | RuntimeException e) {
+            failure = e instanceof IOException io ? io : new IOException(e);
+            throw new IOException("WAL write or fsync failed; the log is unusable until restart", e);
+        }
+    }
+
+    public synchronized long durableLsn() {
+        return durableLsn;
+    }
+
+    public synchronized long appendedLsn() {
+        return appendedLsn;
+    }
+
+    private void checkUsable() throws IOException {
+        if (failure != null) {
+            throw new IOException("WAL failed earlier and is unusable until restart", failure);
+        }
+    }
+
+    /** Closes the file. Buffered, unforced records are dropped: nothing committed is among them. */
+    @Override
+    public synchronized void close() throws IOException {
+        file.close();
+    }
+}
