@@ -62,7 +62,9 @@ public class BplusTree<K extends Comparable<K>,V> {
             BplusTreeNode<K,V> childToInsert = node.getChildren().get(childIndex);
             SplitInfo splitResult = insertRecursively(childToInsert, key, value);
             if (splitResult != null) {
-                int insertPos = findPositionToInsert(splitResult.promotedKey, node);
+                // The new node goes right after the child that split. Searching by key would pick the
+                // wrong place when separators repeat (B07).
+                int insertPos = childIndex;
                 node.getKeys().add(insertPos, splitResult.promotedKey);
                 node.getChildren().add(insertPos+1, splitResult.newNode);
                 if (node.isFull(maxDegree)) {

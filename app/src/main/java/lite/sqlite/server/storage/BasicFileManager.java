@@ -39,16 +39,6 @@ public class BasicFileManager implements FileManager {
         if (!dbDirectory.exists()) {
             dbDirectory.mkdirs();
         }
-        
-        // Clean up temp files
-        String[] files = dbDirectory.list();
-        if (files != null) {
-            for (String filename : files) {
-                if (filename.startsWith("temp")) {
-                    new File(dbDirectory, filename).delete();
-                }
-            }
-        }
     }
 
     @Override 

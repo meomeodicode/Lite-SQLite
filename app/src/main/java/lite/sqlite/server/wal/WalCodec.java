@@ -13,9 +13,11 @@ import lite.sqlite.server.wal.WalRecord.Type;
  *
  * <pre>
  * length:i32 | crc:i32 | type:u8 | statementId:i64 | body
- * body (DELETE)         = fileLen:u16 | file (US-ASCII) | block:i32 | slot:i32
+ * body (DELETE)         = fileLen:u16 | file (UTF-8) | block:i32 | slot:i32
  * body (INSERT, UPDATE) = DELETE body | bytesLen:i32 | bytes
  * </pre>
+ *
+ * File names were US-ASCII in slice A; ASCII names have the same bytes in UTF-8, so its logs still read.
  *
  * {@code length} counts type + statementId + body. The CRC32C covers the 4 length bytes and
  * everything after the CRC, so a torn length is caught too.
@@ -34,7 +36,7 @@ public final class WalCodec {
     }
 
     public static byte[] encode(WalRecord r) {
-        byte[] file = r instanceof PageChange p ? p.file().getBytes(StandardCharsets.US_ASCII) : null;
+        byte[] file = r instanceof PageChange p ? p.file().getBytes(StandardCharsets.UTF_8) : null;
         if (file != null && file.length > 0xFFFF) {
             throw new IllegalArgumentException("file name too long: " + file.length);
         }
@@ -108,7 +110,7 @@ public final class WalCodec {
                     bytes = new byte[b.getInt()];
                     b.get(bytes);
                 }
-                record = new PageChange(type, statementId, new String(file, StandardCharsets.US_ASCII),
+                record = new PageChange(type, statementId, new String(file, StandardCharsets.UTF_8),
                         block, slot, bytes);
             }
             if (b.position() != offset + HEADER + length) {

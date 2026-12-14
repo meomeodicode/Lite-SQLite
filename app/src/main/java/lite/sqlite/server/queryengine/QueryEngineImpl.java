@@ -1,5 +1,6 @@
 package lite.sqlite.server.queryengine;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -72,6 +73,10 @@ public class QueryEngineImpl implements QueryEngine {
      * at the end of the constructor; not final only because the pool's WAL-rule callback reads it.
      */
     private WalWriter wal;
+    /** Held from before the first file is opened until close, so only one engine uses the directory (B09). */
+    private final Closeable lock;
+
+    static final String LOCK_FILE_NAME = "db.lock";
 
     /** B+tree max degree for new indexes; stored per index in the catalog, so changing it never affects old ones. */
     static final int DEFAULT_MAX_DEGREE = 100;
@@ -115,6 +120,7 @@ public class QueryEngineImpl implements QueryEngine {
         this.eventEmitter = Objects.requireNonNull(eventEmitter, "eventEmitter must not be null");
         this.catalogStore = Objects.requireNonNull(catalogStore, "catalogStore must not be null");
         this.io = Objects.requireNonNull(io, "io must not be null");
+        this.lock = lockDatabase();
         this.fileManager = new BasicFileManager(dbDirectory, null, io);
         // The WAL rule goes through the log, which opens only after the catalog (below). Until then
         // no page carries a logged change (pageLSN 0); a page that did would be a bug, so fail loudly.
@@ -126,12 +132,26 @@ public class QueryEngineImpl implements QueryEngine {
                 throw new IllegalStateException("page with pageLSN " + lsn + " written before the WAL is open");
             }
         });
-        loadCatalog();
-        // After the catalog: a catalog that fails closed must leave the directory untouched (D-007).
         try {
+            loadCatalog();
+            // After the catalog: a catalog that fails closed must leave the directory untouched (D-007).
             this.wal = WalWriter.open(io, dbDirectory.toPath().resolve(WalWriter.FILE_NAME));
         } catch (IOException e) {
+            releaseAfterFailedOpen();
             throw new UncheckedIOException("Cannot open the write-ahead log in " + dbDirectory, e);
+        } catch (RuntimeException | Error e) {
+            releaseAfterFailedOpen();
+            throw e;
+        }
+    }
+
+    private Closeable lockDatabase() {
+        try {
+            Files.createDirectories(dbDirectory.toPath());
+            return io.lock(dbDirectory.toPath().resolve(LOCK_FILE_NAME));
+        } catch (IOException e) {
+            throw new UncheckedIOException("Cannot lock database " + dbDirectory
+                    + "; it may be already open: " + e.getMessage(), e);
         }
     }
 
@@ -176,7 +196,6 @@ public class QueryEngineImpl implements QueryEngine {
                     TableIndex<?> built = table.buildIndex(idx.name(), idx.columnName(), idx.unique(), idx.maxDegree());
                     table.addIndex(built);
                 } catch (IOException | RuntimeException e) {
-                    releaseHandlesAfterFailedOpen();
                     throw new IllegalStateException("Cannot rebuild index '" + idx.name() + "' on table '"
                             + def.name() + "': " + e.getMessage() + "; refusing to start", e);
                 }
@@ -186,12 +205,12 @@ public class QueryEngineImpl implements QueryEngine {
         warnAboutOrphans();
     }
 
-    /** Close open .tbl handles without flushing: a failed open must not write any page. */
-    private void releaseHandlesAfterFailedOpen() {
-        try {
-            fileManager.close();
+    /** Closes the .tbl handles without flushing (a failed open must not write any page), then the lock. */
+    private void releaseAfterFailedOpen() {
+        try (Closeable heldLock = lock; Closeable tableFiles = fileManager::close) {
+            // closed in reverse order, the lock last
         } catch (Exception closeFailure) {
-            System.err.println("WARNING: could not release table files after failed open: " + closeFailure.getMessage());
+            System.err.println("WARNING: could not release files after failed open: " + closeFailure.getMessage());
         }
     }
 
@@ -918,10 +937,9 @@ public class QueryEngineImpl implements QueryEngine {
 
     @Override
     public void close() {
-        try {
+        // Closed in reverse order, also when the flush fails: the lock goes last, once no file is open.
+        try (Closeable heldLock = lock; Closeable log = wal; Closeable tableFiles = fileManager::close) {
             bufferPool.flushAll();
-            fileManager.close();
-            wal.close();
         } catch (IOException e) {
             throw new RuntimeException("Failed to close query engine resources", e);
         }

@@ -70,4 +70,20 @@ class WalCodecTest {
         assertThrows(IllegalStateException.class, () -> WalCodec.decode(bytes, 0),
                 "a valid CRC means we wrote it: an unknown type is a newer format, not a torn write");
     }
+
+    @Test
+    void fileNamesThatDifferOnlyInNonAsciiCharactersStayDifferent() {
+        for (String file : List.of("caf\u00e9.tbl", "caf\u00fc.tbl", "\u6e29\u5ea6.tbl")) {
+            WalRecord r = PageChange.delete(1, file, 0, 0);
+            assertEquals(r, WalCodec.decode(WalCodec.encode(r), 0).record(), "the log must keep " + file);
+        }
+    }
+
+    @Test
+    void asciiFileNameKeepsItsSliceABytes() {
+        byte[] bytes = WalCodec.encode(PageChange.delete(1, "users.tbl", 0, 0));
+        byte[] name = java.util.Arrays.copyOfRange(bytes, 19, 19 + 9); // after the u16 length at 17
+        assertEquals("users.tbl", new String(name, java.nio.charset.StandardCharsets.US_ASCII));
+        assertEquals(9, ByteBuffer.wrap(bytes).getShort(17));
+    }
 }

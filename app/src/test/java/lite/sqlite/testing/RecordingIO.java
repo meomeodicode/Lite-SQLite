@@ -1,5 +1,6 @@
 package lite.sqlite.testing;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
@@ -59,6 +60,11 @@ public final class RecordingIO implements FileIOProvider {
     @Override
     public void replace(Path from, Path to) throws IOException {
         delegate.replace(from, to);
+    }
+
+    @Override
+    public Closeable lock(Path file) throws IOException {
+        return delegate.lock(file);
     }
 
     private synchronized void record(String file, Op op, long position, int length) {

@@ -1,10 +1,12 @@
 package lite.sqlite.testing;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -39,6 +41,8 @@ public final class SimulatedDisk implements FileIOProvider {
     }
 
     private final Map<Path, FileState> files = new TreeMap<>();
+    /** Lock file to its holder. Kept here, not on the real file: a crashed engine never closes its lock (R-7). */
+    private final Map<Path, Object> locks = new HashMap<>();
     private boolean crashed;
     private int forceCount;
 
@@ -78,6 +82,21 @@ public final class SimulatedDisk implements FileIOProvider {
             moving.reopenAt(toKey);
             files.put(toKey, moving);
         }
+    }
+
+    @Override
+    public synchronized Closeable lock(Path file) throws IOException {
+        checkPower();
+        Path key = file.toAbsolutePath().normalize();
+        Object holder = new Object();
+        if (locks.putIfAbsent(key, holder) != null) {
+            throw new IOException("SimulatedDisk: " + key + " is locked");
+        }
+        return () -> {
+            synchronized (SimulatedDisk.this) {
+                locks.remove(key, holder);
+            }
+        };
     }
 
     /** Power loss: every unforced write is gone, and every later operation through this disk fails. */
@@ -120,6 +139,7 @@ public final class SimulatedDisk implements FileIOProvider {
 
     private void powerOff() throws IOException {
         crashed = true;
+        locks.clear();
         for (FileState state : files.values()) {
             state.closeDurable();
         }
