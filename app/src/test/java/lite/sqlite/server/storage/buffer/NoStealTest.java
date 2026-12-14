@@ -58,8 +58,8 @@ class NoStealTest {
     private void change(int blockNum) throws IOException {
         Block block = new Block(FILE, blockNum);
         Page page = pool.pinBlock(block);
+        pool.own(block, STATEMENT);
         page.setInt(100, 4242);
-        pool.markDirty(block, STATEMENT);
         pool.unpinBlock(block);
     }
 
@@ -73,7 +73,7 @@ class NoStealTest {
         assertThrows(StatementTooLargeException.class, () -> change(POOL));
 
         assertEquals(0, io.countSuffix(".tbl", Op.WRITE), "an uncommitted page reached the file");
-        assertEquals(POOL, pool.discard(STATEMENT), "abort drops every owned frame");
+        assertEquals(POOL, pool.restore(STATEMENT), "abort restores every owned frame");
         for (int i = 0; i <= POOL; i++) {
             Block block = new Block(FILE, i);
             assertEquals(0, pool.pinBlock(block).getInt(100), "block " + i + " after abort");
@@ -110,5 +110,121 @@ class NoStealTest {
         pool.unpinBlock(extra);
 
         assertEquals(1, io.countSuffix(".tbl", Op.WRITE), "one committed page evicted and written");
+    }
+
+    // ---- slice B, D-024: abort restores a copy kept in memory ----
+
+    /** Changes {@code block} as an earlier, committed statement; the change exists only in memory. */
+    private void commitInMemory(Block block, int value) throws IOException {
+        Page page = pool.pinBlock(block);
+        pool.own(block, STATEMENT - 1);
+        page.setInt(100, value);
+        pool.releaseOwnership(STATEMENT - 1);
+        pool.unpinBlock(block);
+    }
+
+    private int valueOf(Block block) throws IOException {
+        int value = pool.pinBlock(block).getInt(100);
+        pool.unpinBlock(block);
+        return value;
+    }
+
+    @Test
+    @DisplayName("abort brings back committed changes that were never written, and they are still due to be written")
+    void abortKeepsCommittedChangesThatAreNotOnDisk() throws IOException {
+        Block block = new Block(FILE, 0);
+        commitInMemory(block, 11);
+        change(0);
+
+        assertEquals(1, pool.restore(STATEMENT));
+
+        assertEquals(11, valueOf(block), "the committed change was lost with the failed one");
+        assertEquals(0, io.countSuffix(".tbl", Op.WRITE), "precondition: it exists only in memory");
+        pool.flushAll();
+        assertEquals(1, io.countSuffix(".tbl", Op.WRITE), "the restored page must still be dirty");
+        assertEquals(11, valueInFile(block));
+    }
+
+    private int valueInFile(Block block) throws IOException {
+        Page page = new Page();
+        files.read(block, page);
+        return page.getInt(100);
+    }
+
+    @Test
+    @DisplayName("a page that was clean before the failed statement is clean again")
+    void abortLeavesACleanPageClean() throws IOException {
+        change(0);
+        pool.restore(STATEMENT);
+
+        pool.flushAll();
+
+        assertEquals(0, io.countSuffix(".tbl", Op.WRITE), "nothing changed, so nothing to write");
+    }
+
+    @Test
+    @DisplayName("abort goes back to before the statement's first change, not its last")
+    void abortUndoesEveryChangeOfTheStatement() throws IOException {
+        Block block = new Block(FILE, 0);
+        commitInMemory(block, 11);
+        change(0);
+        change(0);
+
+        pool.restore(STATEMENT);
+
+        assertEquals(11, valueOf(block));
+    }
+
+    @Test
+    @DisplayName("each statement starts from a fresh copy: a commit in between is not undone")
+    void copyIsDroppedAtCommit() throws IOException {
+        Block block = new Block(FILE, 0);
+        commitInMemory(block, 11);
+        commitInMemory(block, 22);
+        change(0);
+
+        pool.restore(STATEMENT);
+
+        assertEquals(22, valueOf(block));
+    }
+
+    @Test
+    @DisplayName("abort restores only its own statement's pages")
+    void abortLeavesOtherStatementsAlone() throws IOException {
+        Block other = new Block(FILE, 1);
+        Page page = pool.pinBlock(other);
+        pool.own(other, STATEMENT + 1);
+        page.setInt(100, 33);
+        pool.unpinBlock(other);
+        change(0);
+
+        assertEquals(1, pool.restore(STATEMENT));
+
+        assertEquals(33, valueOf(other));
+        assertThrows(IllegalStateException.class, () -> pool.own(other, STATEMENT), "still owned by the other statement");
+    }
+
+    @Test
+    @DisplayName("abort while the page is pinned: same page object, same pins, so it cannot be evicted under its user")
+    void abortKeepsPins() throws IOException {
+        Block block = new Block(FILE, 0);
+        Page page = pool.pinBlock(block);
+        pool.pinBlock(block);
+        pool.own(block, STATEMENT);
+        page.setInt(100, 4242);
+
+        pool.restore(STATEMENT);
+
+        assertEquals(0, page.getInt(100), "the user's page object shows the restored bytes");
+        pool.unpinBlock(block); // one of two pins left
+        for (int i = 1; i < POOL; i++) {
+            pool.pinBlock(new Block(FILE, i));
+        }
+        assertThrows(StatementTooLargeException.class, () -> pool.pinBlock(new Block(FILE, POOL)),
+                "every frame is pinned, so nothing may be evicted");
+        pool.unpinBlock(block);
+        pool.pinBlock(new Block(FILE, POOL)); // now block 0 can go
+        pool.unpinBlock(new Block(FILE, POOL));
+        assertEquals(0, valueOf(block));
     }
 }

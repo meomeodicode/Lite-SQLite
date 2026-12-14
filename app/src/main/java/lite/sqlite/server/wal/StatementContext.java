@@ -15,7 +15,7 @@ import lite.sqlite.server.wal.WalRecord.PageChange;
  * <pre>
  * ACTIVE --commit(): COMMIT appended and forced--> COMMITTED  (frames released, still dirty)
  *   |
- *   +----abort(), or commit() threw--------------> ABORTED    (owned frames dropped, D-020)
+ *   +----abort(), or commit() threw--------------> ABORTED    (owned frames restored, D-024)
  * </pre>
  *
  * The commit point is the fsync inside {@link #commit()} (FR-002). A commit that throws leaves the
@@ -44,11 +44,16 @@ public final class StatementContext implements PageLog {
         return state;
     }
 
+    /** Takes the page before it changes, so abort can put it back even if logging the change then fails. */
+    @Override
+    public void beforeChange(Block block) {
+        requireActive();
+        pool.own(block, id);
+    }
+
     @Override
     public long logChange(Block block, Op op, int slot, byte[] rowBytes) throws IOException {
         requireActive();
-        // Own the frame first: if the append below throws, abort must still drop the changed page.
-        pool.markDirty(block, id);
         PageChange change = switch (op) {
             case INSERT -> PageChange.insert(id, block.getFileName(), block.getBlockNum(), slot, rowBytes);
             case UPDATE -> PageChange.update(id, block.getFileName(), block.getBlockNum(), slot, rowBytes);
@@ -70,13 +75,13 @@ public final class StatementContext implements PageLog {
         pool.releaseOwnership(id);
     }
 
-    /** Drops the frames this statement changed. No-op after commit, and safe to call twice. */
+    /** Puts the pages this statement changed back to what they were before it (D-024). No-op after commit, and safe to call twice. */
     public void abort() {
         if (state != State.ACTIVE) {
             return;
         }
         state = State.ABORTED;
-        pool.discard(id);
+        pool.restore(id);
     }
 
     private void requireActive() {

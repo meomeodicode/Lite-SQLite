@@ -45,7 +45,7 @@ public class SlottedRecordPage {
     /**
      * Creates a record page view whose every change is logged through {@code log} before it
      * counts: each successful insert, update or delete appends one record and stamps the page with
-     * that record's LSN (D-019). The log also marks the block dirty and owned by its statement.
+     * that record's LSN (D-019). Before the change, the log's statement takes ownership of the block.
      *
      * @param log the running statement's log, or null for no logging
      */
@@ -55,11 +55,6 @@ public class SlottedRecordPage {
         this.blockId = blockId;
         this.bufferPool = bufferPool;
         this.log = log;
-
-        if (getRecordCount() == 0) {
-            setFreeSpacePointer(Page.PAGE_SIZE);
-            setRecordCount(0);
-        }
     }
     
     /**
@@ -69,64 +64,105 @@ public class SlottedRecordPage {
      * @return true when insertion succeeds, false when insufficient space
      */
     public boolean insert(Object[] record) {
-        byte[] recordData = serializeRecord(record);
-        int recordLength = recordData.length;
-
-        if (checkSufficientRecordSpace(recordLength)) {
-            int freePointer = getFreeSpacePointer();
-            int newFreePointer = freePointer - recordLength;
-            int recordOffset = newFreePointer;
-            
-            if (recordOffset < DIRECTORY_OFFSET + HEADER_SIZE + ((getRecordCount() + 1) * SLOT_SIZE)) {
-                return false;
-            }
-            
-            page.write(recordOffset, recordData);
-            setFreeSpacePointer(newFreePointer);
-            
-            int recordCount = getRecordCount();
-            int slotOffset = DIRECTORY_OFFSET + HEADER_SIZE + (recordCount * SLOT_SIZE);
-            
-            page.setInt(slotOffset + SLOT_OFFSET, recordOffset);
-            page.setInt(slotOffset + SLOT_LENGTH, recordLength);
-
-            setRecordCount(recordCount + 1);
-            recordChange(PageLog.Op.INSERT, recordCount, recordData);
-            return true;
-        }
-
-        return false;
+        return insertBytes(serializeRecord(record));
     }
 
-    /**
-     * Checks if this page can fit the provided logical record values.
-     *
-     * @param record logical record values
-     * @return true when insert would have enough space (after optional compaction), false otherwise
-     */
-    public boolean checkSufficientRecordSpace(Object[] record) {
-        int recordLength = serializeRecord(record).length;
-        return checkSufficientRecordSpace(recordLength);
-    }
-
-    /**
-     * Checks whether this page can fit a record payload of the given byte length.
-     *
-     * @param recordLength serialized record length in bytes
-     * @return true when enough space exists (including slot metadata), false otherwise
-     */
-    private boolean checkSufficientRecordSpace(int recordLength) {
-        int requiredSpace = recordLength + SLOT_SIZE;
-        if (hasSpace(requiredSpace)) {
-            return true;
+    private boolean insertBytes(byte[] row) {
+        if (row.length > largestRowThatFits()) {
+            return false;
         }
-
-        if (getFragmentationRatio() > 0.2) {
+        beforeChange();
+        if (!hasSpace(row.length + SLOT_SIZE)) {
             compactPage();
-            return hasSpace(requiredSpace);
         }
+        int slot = getRecordCount(); // after compaction, which restarts the slots when no row is left
+        int recordOffset = getFreeSpacePointer() - row.length;
+        page.write(recordOffset, row);
+        setRecordCount(slot + 1);
+        setFreeSpacePointer(recordOffset);
+        setSlot(slot, recordOffset, row.length);
+        recordChange(PageLog.Op.INSERT, slot, row);
+        return true;
+    }
 
+    /**
+     * Whether {@link #insert} of this row would succeed. Changes nothing: a page may change only
+     * together with a logged change, or replay could not reproduce it (research R-5).
+     */
+    public boolean canFit(Object[] record) {
+        return serializeRecord(record).length <= largestRowThatFits();
+    }
+
+    /**
+     * Size in bytes of the largest row an insert would accept, counting the space a compaction would
+     * free when the insert is allowed to compact. Negative when not even a slot fits. Changes nothing.
+     */
+    public int largestRowThatFits() {
+        int space = getFragmentationRatio() > 0.2 ? spaceAfterCompaction() : contiguousSpace();
+        return space - SLOT_SIZE;
+    }
+
+    /**
+     * Applies one logged change again, from its raw row bytes, through the same code as normal running
+     * (recovery, FR-005), and stamps the page with {@code lsn}. Logs nothing. Throws when the change
+     * cannot land in its logged slot, and changes nothing: the page is not in the state the log says it was.
+     */
+    public void redo(PageLog.Op op, int slot, byte[] row, long lsn) {
+        if (log != null) {
+            throw new IllegalStateException("redo on a page view that logs its changes");
+        }
+        boolean applied = switch (op) {
+            case INSERT -> slot == slotForInsert(row.length) && insertBytes(row);
+            case UPDATE -> updateBytes(slot, row);
+            case DELETE -> delete(slot);
+        };
+        if (!applied) {
+            throw new IllegalStateException("cannot replay " + op + " at " + blockId + " slot " + slot
+                    + " (LSN " + lsn + "): the page does not match the log");
+        }
+        page.setLong(Page.PAGE_LSN_OFFSET, lsn);
+    }
+
+    /** The slot an insert of this size would use: compacting a page with no live row restarts its slots. */
+    private int slotForInsert(int length) {
+        boolean restarts = !hasSpace(length + SLOT_SIZE) && !hasLiveRow();
+        return restarts ? 0 : getRecordCount();
+    }
+
+    private boolean hasLiveRow() {
+        for (int slot = 0; slot < getRecordCount(); slot++) {
+            if (isLive(slot)) {
+                return true;
+            }
+        }
         return false;
+    }
+
+    private boolean isLive(int slot) {
+        return slot >= 0 && slot < getRecordCount()
+                && page.getInt(HEADER_SIZE + slot * SLOT_SIZE + SLOT_OFFSET) != -1;
+    }
+
+    private void setSlot(int slot, int recordOffset, int length) {
+        int slotOffset = HEADER_SIZE + slot * SLOT_SIZE;
+        page.setInt(slotOffset + SLOT_OFFSET, recordOffset);
+        page.setInt(slotOffset + SLOT_LENGTH, length);
+    }
+
+    private int contiguousSpace() {
+        return getFreeSpacePointer() - HEADER_SIZE - getRecordCount() * SLOT_SIZE;
+    }
+
+    /** What {@link #contiguousSpace} would be after {@link #compactPage}, without compacting. */
+    private int spaceAfterCompaction() {
+        int liveBytes = 0;
+        for (int slot = 0; slot < getRecordCount(); slot++) {
+            if (isLive(slot)) {
+                liveBytes += page.getInt(HEADER_SIZE + slot * SLOT_SIZE + SLOT_LENGTH);
+            }
+        }
+        int slots = hasLiveRow() ? getRecordCount() : 0; // compaction restarts the slots of an empty page
+        return Page.PAGE_SIZE - HEADER_SIZE - slots * SLOT_SIZE - liveBytes;
     }
 
     /**
@@ -156,67 +192,46 @@ public class SlottedRecordPage {
      * @return true when update succeeds, false otherwise
      */
     public boolean update(int slot, Object[] record) {
-        if (slot < 0 || slot >= getRecordCount()) {
-            return false; 
-        }
-        
-        int slotOffset = DIRECTORY_OFFSET + HEADER_SIZE + (slot * SLOT_SIZE);
-        int currentOffset = page.getInt(slotOffset + SLOT_OFFSET);
-        if (currentOffset == -1) {
+        return isLive(slot) && updateBytes(slot, serializeRecord(record));
+    }
+
+    private boolean updateBytes(int slot, byte[] row) {
+        if (!isLive(slot)) {
             return false;
         }
-        int currentLength = page.getInt(slotOffset + SLOT_LENGTH);
-        byte[] newRecordData = serializeRecord(record);
-        int newLength = newRecordData.length;
-        
-        if (newLength <= currentLength) {
-            page.write(currentOffset, newRecordData);
-            page.setInt(slotOffset + SLOT_LENGTH, newLength);
-            recordChange(PageLog.Op.UPDATE, slot, newRecordData);
-            return true;
+        int slotOffset = HEADER_SIZE + slot * SLOT_SIZE;
+        int recordOffset = page.getInt(slotOffset + SLOT_OFFSET);
+        boolean moves = row.length > page.getInt(slotOffset + SLOT_LENGTH); // too big for its place
+        boolean compacts = moves && !hasSpace(row.length);
+        // Decide before changing anything, so a failure changes nothing.
+        if (compacts && (getFragmentationRatio() < 0.2 || row.length > spaceAfterCompaction())) {
+            return false;
         }
-        else {
-            if (hasSpace(newLength)) {
-                int newOffset = getFreeSpacePointer() - newLength;
-                page.write(newOffset, newRecordData);
-                setFreeSpacePointer(newOffset);
-                page.setInt(slotOffset + SLOT_OFFSET, newOffset);
-                page.setInt(slotOffset + SLOT_LENGTH, newLength);
-                recordChange(PageLog.Op.UPDATE, slot, newRecordData);
-                return true;
-            }
-            else if (getFragmentationRatio() >= 0.2) {
-                compactPage();
-                if (hasSpace(newLength)) {
-                    int newOffset = getFreeSpacePointer() - newLength;
-                    page.write(newOffset, newRecordData);
-                    setFreeSpacePointer(newOffset);
-                    page.setInt(slotOffset + SLOT_OFFSET, newOffset);
-                    page.setInt(slotOffset + SLOT_LENGTH, newLength);
-                    recordChange(PageLog.Op.UPDATE, slot, newRecordData);
-                    return true;
-                }
-                else {
-                    return false;
-                }
-            }
-            else {
-                return false;
-            }
+        beforeChange();
+        if (compacts) {
+            compactPage();
         }
+        if (moves) {
+            recordOffset = getFreeSpacePointer() - row.length;
+            setFreeSpacePointer(recordOffset);
+        }
+        page.write(recordOffset, row);
+        setSlot(slot, recordOffset, row.length);
+        recordChange(PageLog.Op.UPDATE, slot, row);
+        return true;
     }
-  
+
     /**
      * Marks a slot as deleted and optionally compacts the page.
      *
      * @param slot slot number to delete
-     * @return true when delete succeeds, false for invalid slot
+     * @return true when delete succeeds, false for an invalid or already deleted slot
      */
     public boolean delete(int slot) {
-        int recordCount = getRecordCount();
-        if (slot < 0 || slot >= recordCount) {
-            return false; 
+        if (!isLive(slot)) {
+            return false; // also when already deleted: a change that changes nothing must not be logged
         }
+        beforeChange();
 
         int slotOffset = DIRECTORY_OFFSET + HEADER_SIZE + (slot * SLOT_SIZE);
         page.setInt(slotOffset + SLOT_OFFSET, -1);
@@ -285,11 +300,7 @@ public class SlottedRecordPage {
      * @return true when enough space is available
      */
     public boolean hasSpace(int size) {
-        int freeSpaceStart = DIRECTORY_OFFSET + HEADER_SIZE + (getRecordCount() * SLOT_SIZE);
-        int freeSpaceEnd = getFreeSpacePointer();
-        int availableSpace = freeSpaceEnd - freeSpaceStart;
-
-        return size <= availableSpace;
+        return size <= contiguousSpace();
     }
     
     /**
@@ -316,7 +327,8 @@ public class SlottedRecordPage {
      * @return free-space pointer offset
      */
     private int getFreeSpacePointer() {
-        return page.getInt(FREE_POINTER_OFFSET);
+        // A page that never held a row is all zeros; nothing writes the pointer before the first insert.
+        return getRecordCount() == 0 ? Page.PAGE_SIZE : page.getInt(FREE_POINTER_OFFSET);
     }
     
     /**
@@ -331,9 +343,15 @@ public class SlottedRecordPage {
         page.setInt(FREE_POINTER_OFFSET, pointer);
     }
     
+    /** Starts a change that will succeed. Every path that changes a byte of the page goes through here first. */
+    private void beforeChange() {
+        if (log != null) {
+            log.beforeChange(blockId);
+        }
+    }
+
     /**
-     * Ends a successful change. With a log: append the change record (which also marks the block
-     * dirty and owned by the statement) and stamp the page with its LSN, so the pool can keep the
+     * Ends a successful change. With a log: append the change record and stamp the page with its LSN, so the pool can keep the
      * WAL rule. Without one: only mark the block dirty.
      */
     private void recordChange(PageLog.Op op, int slot, byte[] rowBytes) {
@@ -464,7 +482,8 @@ public class SlottedRecordPage {
     }
 
     /**
-     * Compacts live records to reclaim fragmented free space.
+     * Compacts live records to reclaim fragmented free space. Call only inside a change that then
+     * succeeds: that change's record is the only trace of the compaction in the log (R-5).
      */
     private void compactPage() {
         int recordCount = getRecordCount();
@@ -489,7 +508,6 @@ public class SlottedRecordPage {
         if (activeRecord.isEmpty()) {
             setRecordCount(0);
             setFreeSpacePointer(Page.PAGE_SIZE);
-            markDirty(); 
             return;
         } 
 
@@ -514,7 +532,6 @@ public class SlottedRecordPage {
         }
     
         setFreeSpacePointer(newFreePointer);
-        markDirty(); 
     }
 
     /**

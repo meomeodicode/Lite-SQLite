@@ -168,7 +168,7 @@ public class BasicFileManager implements FileManager {
                 read(block, page);
                 SlottedRecordPage wrapperRecordPage =
                     new SlottedRecordPage(page, table.getSchema(), block, null);
-                if (wrapperRecordPage.checkSufficientRecordSpace(recordValues)) {
+                if (wrapperRecordPage.canFit(recordValues)) {
                     return block;
                 }
             } catch (Exception e) {

@@ -2,9 +2,7 @@ package lite.sqlite.server.storage.buffer;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
-import java.util.List;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 
@@ -108,7 +106,7 @@ public class BufferPool {
         lock.writeLock().lock();
         try {
             cache.forEachValue(frame -> {
-                // No-steal: a running statement's pages wait for its commit (or are dropped by abort).
+                // No-steal: a running statement's pages wait for its commit (or are restored by abort).
                 if (frame.isDirty() && !frame.isOwned()) {
                     try {
                         writePage(frame.getBlockId(), frame.getPage());
@@ -143,11 +141,12 @@ public class BufferPool {
     }
 
     /**
-     * Marks {@code block} dirty and owned by {@code statementId}: it now holds that statement's
-     * uncommitted changes. The frame stays owned until {@link #releaseOwnership} (commit) or
-     * {@link #discard} (abort). The block must be cached, as it is while the statement has it pinned.
+     * Makes {@code statementId} the owner of {@code block}, whose page it is about to change. Must come
+     * before the first byte changes: the pool keeps a copy of the page as it is now, for
+     * {@link #restore}. The frame stays owned until {@link #releaseOwnership} (commit) or
+     * {@link #restore} (abort). The block must be cached, as it is while the statement has it pinned.
      */
-    public void markDirty(Block block, long statementId) {
+    public void own(Block block, long statementId) {
         lock.writeLock().lock();
         try {
             Frame frame = cache.get(block);
@@ -157,8 +156,7 @@ public class BufferPool {
             if (frame.isOwned() && frame.getOwner() != statementId) {
                 throw new IllegalStateException("block " + block + " is owned by statement " + frame.getOwner());
             }
-            frame.setDirty(true);
-            frame.setOwner(statementId);
+            frame.own(statementId);
         } finally {
             lock.writeLock().unlock();
         }
@@ -170,7 +168,7 @@ public class BufferPool {
         try {
             cache.forEachValue(frame -> {
                 if (frame.getOwner() == statementId) {
-                    frame.setOwner(Frame.NO_OWNER);
+                    frame.release();
                 }
             });
         } finally {
@@ -179,26 +177,22 @@ public class BufferPool {
     }
 
     /**
-     * Abort (D-020): drops every frame the statement owns without writing it. Under no-steal its
-     * changes never reached disk, and every committed change was flushed at its commit (D-015), so
-     * the next read of the block loads exactly the state before the statement. Returns the number of
-     * frames dropped.
+     * Abort (D-024): puts every page the statement owns back to what it was before the statement's
+     * first change, from memory. Reading the page from disk again would be wrong: the file may lack
+     * committed changes that so far exist only in this frame and the log. Returns the number of pages
+     * restored.
      */
-    public int discard(long statementId) {
+    public int restore(long statementId) {
         lock.writeLock().lock();
         try {
-            List<Frame> owned = new ArrayList<>();
+            int[] restored = {0};
             cache.forEachValue(frame -> {
                 if (frame.getOwner() == statementId) {
-                    owned.add(frame);
+                    frame.restore();
+                    restored[0]++;
                 }
             });
-            for (Frame frame : owned) {
-                cache.remove(frame.getBlockId());
-                frame.reset();
-                freeFrames.push(frame);
-            }
-            return owned.size();
+            return restored[0];
         } finally {
             lock.writeLock().unlock();
         }

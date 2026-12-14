@@ -156,7 +156,7 @@ public class QueryEngineImpl implements QueryEngine {
     }
 
     /**
-     * Ends a failed write statement (D-020): drops the pages it changed and rebuilds the table's
+     * Ends a failed write statement (D-024): restores the pages it changed and rebuilds the table's
      * indexes from the restored heap. A failure here is reported with the statement's own error, so
      * it is printed rather than thrown.
      */

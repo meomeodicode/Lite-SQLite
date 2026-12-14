@@ -59,4 +59,31 @@ class StatementAbortE2ETest {
     private void ok(String sql) {
         assertNull(engine.doUpdate(sql).getErrorMessage(), sql);
     }
+
+    /**
+     * US3 scenario 1 and the user's prediction of 2026-12-15. While every commit still flushes (D-015)
+     * the disk copy is current, so this can only fail once T033 removes the flush; recheck at T036.
+     */
+    @Test
+    @DisplayName("a failed UPDATE keeps rows committed on the same page, now and after a later write and a reopen")
+    void committedRowsSurviveALaterFailureOnTheirPage() {
+        File dbDirectory = tempDir.resolve("database").toFile();
+        engine = new QueryEngineImpl(dbDirectory);
+        ok("CREATE TABLE users (id INTEGER, email VARCHAR(30))");
+        assertNull(engine.doCreateIndex("CREATE UNIQUE INDEX idx_email ON users (email)").getErrorMessage());
+        ok("INSERT INTO users (id, email) VALUES (1, 'a@x.com')");
+        ok("INSERT INTO users (id, email) VALUES (2, 'b@x.com')");
+
+        assertNotNull(engine.doUpdate("UPDATE users SET email = 'same@x.com'").getErrorMessage());
+
+        assertEquals(List.of(List.of("1", "a@x.com"), List.of("2", "b@x.com")),
+                engine.doQuery("SELECT * FROM users").getRows(), "right after the failure");
+        // A later change gives the page a newer LSN. If a committed row were missing from it by then,
+        // recovery would skip that row's record and the loss would be permanent.
+        ok("INSERT INTO users (id, email) VALUES (3, 'c@x.com')");
+        engine.close();
+        engine = new QueryEngineImpl(dbDirectory);
+        assertEquals(List.of(List.of("1", "a@x.com"), List.of("2", "b@x.com"), List.of("3", "c@x.com")),
+                engine.doQuery("SELECT * FROM users").getRows(), "after a later write and a reopen");
+    }
 }

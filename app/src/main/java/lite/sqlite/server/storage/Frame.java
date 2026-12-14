@@ -11,13 +11,37 @@ public class Frame {
     private long lastAccessTime;
     /** Statement whose uncommitted changes this frame holds (no-steal, D-020); NO_OWNER otherwise. */
     private long owner = NO_OWNER;
+    /** The page and its dirty flag from before the owner's first change (D-024); null when not owned. */
+    private byte[] savedPage;
+    private boolean savedDirty;
 
     public long getOwner() {
         return owner;
     }
 
-    public void setOwner(long owner) {
-        this.owner = owner;
+    /** Call before the statement's first change to the page: keeps a copy for {@link #restore}. Repeats do nothing. */
+    public void own(long statementId) {
+        if (owner == statementId) {
+            return;
+        }
+        savedPage = new byte[page.capacity()];
+        page.read(0, savedPage);
+        savedDirty = dirty;
+        owner = statementId;
+        dirty = true;
+    }
+
+    /** The owner committed: its changes stay, the frame stays dirty, and the copy is no longer needed. */
+    public void release() {
+        owner = NO_OWNER;
+        savedPage = null;
+    }
+
+    /** The owner aborted: back to the copy, in place, so the page's current users and pins stay valid. */
+    public void restore() {
+        page.write(0, savedPage);
+        dirty = savedDirty;
+        release();
     }
 
     public boolean isOwned() {
@@ -98,7 +122,7 @@ public class Frame {
         this.page = null;
         this.pinCount = 0;
         this.dirty = false;
-        this.owner = NO_OWNER;
+        release();
         this.lastAccessTime = System.currentTimeMillis();
     }
 
