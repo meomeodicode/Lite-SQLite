@@ -17,5 +17,4 @@ public interface FileManager {
     void forceAll() throws IOException;
     void close() throws IOException;
     int searchForEmptyBlock(String filename);
-    Block searchForInsertableBlock(Table table, Object[] recordValues);
 }

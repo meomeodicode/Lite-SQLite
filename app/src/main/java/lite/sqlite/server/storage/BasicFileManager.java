@@ -11,7 +11,6 @@ import lite.sqlite.server.storage.filemanager.FileManager;
 import lite.sqlite.server.storage.io.FileIO;
 import lite.sqlite.server.storage.io.FileIOProvider;
 import lite.sqlite.server.storage.io.RandomAccessFileIO;
-import lite.sqlite.server.storage.record.SlottedRecordPage;
 import lite.sqlite.server.storage.table.Table;
 
 public class BasicFileManager implements FileManager {
@@ -142,43 +141,6 @@ public class BasicFileManager implements FileManager {
             file.close();
         }
         openFiles.clear();
-    }
-
-    @Override
-    public Block searchForInsertableBlock(Table table, Object[] recordValues) {
-        if (table == null) {
-            throw new IllegalArgumentException("table must not be null");
-        }
-        if (recordValues == null) {
-            throw new IllegalArgumentException("recordValues must not be null");
-        }
-
-        String filename = table.getTableName() + ".tbl";
-        int blockCount;
-        try {
-            blockCount = getBlockCount(filename);
-        } catch (IOException e) {
-            throw new RuntimeException("Cannot get block count for file: " + filename, e);
-        }
-
-        for (int i = 0; i < blockCount; i++) {
-            Block block = new Block(filename, i);
-            Page page = new Page();
-            try {
-                read(block, page);
-                SlottedRecordPage wrapperRecordPage =
-                    new SlottedRecordPage(page, table.getSchema(), block, null);
-                if (wrapperRecordPage.canFit(recordValues)) {
-                    return block;
-                }
-            } catch (Exception e) {
-                // The statement's error shows only this message, so it must carry the cause.
-                throw new RuntimeException("Cannot inspect block while searching insertable block: " + block
-                        + ": " + e.getMessage(), e);
-            }
-        }
-
-        return null;
     }
 
     private FileIO getFile(String filename) throws IOException {

@@ -383,13 +383,7 @@ public class SlottedRecordPage {
      * @return encoded bytes
      */
     private byte[] serializeRecord(Object[] record) {
-        int estimatedSize = calculateRecordSize(record);
-        int maxRecordSize = Page.PAGE_SIZE - HEADER_SIZE - SLOT_SIZE - 100; // Leave some margin
-        if (estimatedSize > maxRecordSize) {
-            throw new IllegalArgumentException("Record too large: " + estimatedSize + 
-                                              " bytes (max: " + maxRecordSize + ")");
-        }
-        
+        int estimatedSize = rowSize(schema, record);
         ByteBuffer buffer = ByteBuffer.allocate(estimatedSize);
         
         for (int i = 0; i < schema.getColumnCount(); i++) {
@@ -453,12 +447,20 @@ public class SlottedRecordPage {
     }
     
     /**
-     * Estimates encoded record size according to schema and current values.
+     * Size in bytes of the row as stored on a page. Throws when no page could hold it.
      *
      * @param record logical record values
-     * @return estimated encoded size in bytes
      */
-    private int calculateRecordSize(Object[] record) {
+    public static int rowSize(Schema schema, Object[] record) {
+        int size = encodedSize(schema, record);
+        int maxRecordSize = Page.PAGE_SIZE - HEADER_SIZE - SLOT_SIZE - 100; // Leave some margin
+        if (size > maxRecordSize) {
+            throw new IllegalArgumentException("Record too large: " + size + " bytes (max: " + maxRecordSize + ")");
+        }
+        return size;
+    }
+
+    private static int encodedSize(Schema schema, Object[] record) {
         int size = 0;
         
         for (int i = 0; i < schema.getColumnCount(); i++) {

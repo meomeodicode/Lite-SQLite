@@ -1,6 +1,9 @@
 package lite.sqlite.server.wal;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.function.Consumer;
 
 import lite.sqlite.server.storage.Block;
 import lite.sqlite.server.storage.buffer.BufferPool;
@@ -28,11 +31,22 @@ public final class StatementContext implements PageLog {
     private final long id;
     private final WalWriter wal;
     private final BufferPool pool;
+    private final Consumer<Block> onPageCommitted;
+    private final Set<Block> changedBlocks = new LinkedHashSet<>();
     private State state = State.ACTIVE;
 
     public StatementContext(WalWriter wal, BufferPool pool) {
+        this(wal, pool, block -> {});
+    }
+
+    /**
+     * @param onPageCommitted called for each page the statement changed, once it is committed. Must not
+     *     throw: the statement can no longer fail. Not called on abort, which leaves no page changed
+     */
+    public StatementContext(WalWriter wal, BufferPool pool, Consumer<Block> onPageCommitted) {
         this.wal = wal;
         this.pool = pool;
+        this.onPageCommitted = onPageCommitted;
         this.id = wal.nextStatementId();
     }
 
@@ -49,6 +63,7 @@ public final class StatementContext implements PageLog {
     public void beforeChange(Block block) {
         requireActive();
         pool.own(block, id);
+        changedBlocks.add(block);
     }
 
     @Override
@@ -64,14 +79,15 @@ public final class StatementContext implements PageLog {
 
     /**
      * Appends COMMIT and forces the log through it: one fsync for the whole statement. Returns only
-     * once the statement is durable; then releases its frames (they stay dirty and are written by the
-     * caller's flush, D-015, or later by eviction).
+     * once the statement is durable; then releases its frames. They stay dirty: eviction or close writes
+     * them later, and until then recovery can rebuild them from the log.
      */
     public void commit() throws IOException {
         requireActive();
         long commitLsn = wal.append(new Commit(id));
         wal.forceUpTo(commitLsn);
         state = State.COMMITTED;
+        changedBlocks.forEach(onPageCommitted); // before the release, while the pool still has to keep the pages
         pool.releaseOwnership(id);
     }
 

@@ -105,6 +105,19 @@ class CommitPointE2ETest {
     }
 
     @Test
+    @DisplayName("INSERT into a block with room: one log fsync, and no table page is written or forced")
+    void insertWritesNoTablePage() {
+        QueryEngineImpl engine = engine();
+        ok(engine, "CREATE TABLE t (id INTEGER, name VARCHAR(20))");
+        io.clear();
+
+        ok(engine, "INSERT INTO t (id, name) VALUES (1, 'alice')");
+
+        assertEquals(1, io.count("wal.log", Op.FORCE), "log fsyncs");
+        assertEquals(List.of(), io.calls().stream().filter(c -> c.file().endsWith(".tbl")).toList());
+    }
+
+    @Test
     @DisplayName("WAL fsync fails: INSERT errors, and after a power loss the row and its COMMIT are absent")
     void walForceFailureFailsInsert() throws IOException {
         QueryEngineImpl engine = engine();

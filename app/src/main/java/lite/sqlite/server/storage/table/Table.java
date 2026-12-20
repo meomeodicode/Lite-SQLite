@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 import lite.sqlite.server.storage.Block;
+import lite.sqlite.server.storage.CorruptPageException;
 import lite.sqlite.server.storage.Page;
 import lite.sqlite.server.storage.buffer.BufferPool;
 import lite.sqlite.server.storage.filemanager.FileManager;
@@ -27,6 +28,8 @@ public class Table implements Iterable<Record> {
     private final BufferPool bufferPool;
     private final FileManager fileManager;
     private List<TableIndex<?>> indexes;  // Add this field
+    /** Null until {@link #buildFreeSpaceMap}. */
+    private FreeSpaceMap freeSpace;
     
     /**
      * Creates a table wrapper bound to a schema, backing buffer pool, and table name.
@@ -230,11 +233,7 @@ public class Table implements Iterable<Record> {
      * @param log the statement's log, or null to change the page without logging
      */
     public RecordId insertRecord(Record record, PageLog log) throws IOException {
-        Block block = fileManager.searchForInsertableBlock(this, record.getValues());
-        if (block == null) {
-            block = fileManager.append(getFileName());
-        }
-
+        Block block = blockWithRoom(record.getValues());
         Page page = bufferPool.pinBlock(block);
         SlottedRecordPage recordPage = new SlottedRecordPage(page, getSchema(), block, bufferPool, log);
         
@@ -294,6 +293,77 @@ public class Table implements Iterable<Record> {
         }
     }
     
+    /**
+     * Reads every page once to learn its free space. Call when the table is created or opened, after
+     * recovery and before the first insert. A corrupt page does not stop the open: the statements that
+     * touch it report it.
+     */
+    public void buildFreeSpaceMap() throws IOException {
+        FreeSpaceMap map = new FreeSpaceMap();
+        int blockCount = fileManager.getBlockCount(getFileName());
+        for (int blockNum = 0; blockNum < blockCount; blockNum++) {
+            try {
+                map.set(blockNum, largestRowThatFits(new Block(getFileName(), blockNum)));
+            } catch (CorruptPageException e) {
+                map.set(blockNum, FreeSpaceMap.UNKNOWN);
+            }
+        }
+        this.freeSpace = map;
+    }
+
+    /**
+     * Updates the map for a page that a committed statement changed (R-6). An abort needs no update: the
+     * page is back to what the entry describes. Never throws, because the statement can no longer fail
+     * and a wrong entry is harmless.
+     */
+    public void refreshFreeSpace(Block block) {
+        int largestRow;
+        try {
+            largestRow = largestRowThatFits(block);
+        } catch (IOException | RuntimeException e) {
+            largestRow = FreeSpaceMap.UNKNOWN;
+        }
+        freeSpace.set(block.getBlockNum(), largestRow);
+    }
+
+    private int largestRowThatFits(Block block) throws IOException {
+        Page page = bufferPool.pinBlock(block);
+        try {
+            return new SlottedRecordPage(page, schema, block, bufferPool).largestRowThatFits();
+        } finally {
+            bufferPool.unpinBlock(block);
+        }
+    }
+
+    /**
+     * The first block with room for the row, or a new one. The map only suggests a block; the page is
+     * read through the pool, so committed changes that are not on disk yet count (FR-008).
+     */
+    private Block blockWithRoom(Object[] values) throws IOException {
+        if (freeSpace == null) {
+            throw new IllegalStateException("free-space map of " + tableName + " is not built");
+        }
+        int rowBytes = SlottedRecordPage.rowSize(schema, values);
+        int candidate;
+        while ((candidate = freeSpace.find(rowBytes)) >= 0) {
+            Block block = new Block(getFileName(), candidate);
+            int largestRow = largestRowThatFits(block);
+            if (rowBytes <= largestRow) {
+                return block;
+            }
+            freeSpace.set(candidate, largestRow); // the map was wrong: correct it and go on
+        }
+        Block added = fileManager.append(getFileName());
+        // Now, not at the statement's end: if the insert fails before it changes the page, the next one still finds it.
+        refreshFreeSpace(added);
+        return added;
+    }
+
+    /** For tests. */
+    FreeSpaceMap freeSpaceMap() {
+        return freeSpace;
+    }
+
     /**
      * Performs a typed index lookup using a comparable key.
      *

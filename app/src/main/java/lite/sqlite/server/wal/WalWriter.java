@@ -5,6 +5,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import java.util.List;
 
 import lite.sqlite.server.storage.buffer.LogForcer;
 import lite.sqlite.server.storage.io.FileIO;
@@ -42,29 +43,68 @@ public final class WalWriter implements LogForcer, Closeable {
     }
 
     /**
-     * Opens or creates the log. Cuts a torn tail (D-021), appends after the last intact record, and
-     * continues statement ids after the highest one in the log, so ids stay unique across restarts
-     * (research R-6).
+     * A log that was read but not changed yet, so that recovery can still refuse to open the database
+     * and leave every file as it was (D-027). {@link #start} turns it into a writer.
      */
-    public static WalWriter open(FileIOProvider io, Path walFile) throws IOException {
-        FileIO file = io.open(walFile);
-        try {
-            WalReader.Result existing = WalReader.read(file);
+    public static final class ExistingLog implements Closeable {
+        private final FileIO file;
+        private final WalReader.Result contents;
+
+        private ExistingLog(FileIO file, WalReader.Result contents) {
+            this.file = file;
+            this.contents = contents;
+        }
+
+        public List<WalEntry> entries() {
+            return contents.entries();
+        }
+
+        /**
+         * Cuts a torn tail (D-021) and makes the log durable. The writer appends after the last intact
+         * record and continues statement ids after the highest one in the log, so ids stay unique across
+         * restarts (research R-6).
+         */
+        public WalWriter start() throws IOException {
             long maxId = 0;
-            for (WalEntry e : existing.entries()) {
+            for (WalEntry e : contents.entries()) {
                 maxId = Math.max(maxId, e.record().statementId());
             }
             // D-021: a crash can leave half a record at the end. The reader stops there, so anything
-            // appended after it would never be read again. Cut it, and make the cut durable before
-            // the first new record can land.
-            long validEnd = existing.validEnd();
+            // appended after it would never be read again.
+            long validEnd = contents.validEnd();
             if (file.size() > validEnd) {
                 file.truncate(validEnd);
-                file.force();
             }
+            // Always, not only after a cut: if just the process died, the records read above may exist only
+            // in the OS cache, and recovery is about to write pages that depend on them (research R-2).
+            file.force();
             return new WalWriter(file, validEnd, maxId + 1);
+        }
+
+        @Override
+        public void close() throws IOException {
+            file.close();
+        }
+    }
+
+    /** Opens or creates the log and reads it, without changing it. */
+    public static ExistingLog read(FileIOProvider io, Path walFile) throws IOException {
+        FileIO file = io.open(walFile);
+        try {
+            return new ExistingLog(file, WalReader.read(file));
         } catch (IOException | RuntimeException e) {
             file.close();
+            throw e;
+        }
+    }
+
+    /** {@link #read} and {@link ExistingLog#start} in one step, for callers that do not recover tables. */
+    public static WalWriter open(FileIOProvider io, Path walFile) throws IOException {
+        ExistingLog log = read(io, walFile);
+        try {
+            return log.start();
+        } catch (IOException | RuntimeException e) {
+            log.close();
             throw e;
         }
     }

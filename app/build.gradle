@@ -42,6 +42,21 @@ test {
     
     jvmArgs '-Xmx1g'
     maxParallelForks = 1  
+    systemProperty 'crash.seeds', '10'
+}
+
+// The long crash suite for the slice gate (SC-001). The normal 'test' task runs the same class with 10 seeds.
+tasks.register('crashTest', Test) {
+    group = 'verification'
+    description = 'Run the crash suite with 100 seeds'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'lite.sqlite.server.queryengine.CrashSuiteTest'
+    }
+    jvmArgs '-Xmx1g'
+    systemProperty 'crash.seeds', '100'
 }
 
 java {
@@ -100,6 +115,13 @@ tasks.register('runBenchmark', JavaExec) {
         (project.findProperty('warmup') ?: '50').toString(),
         (project.findProperty('iterations') ?: '200').toString()
     )
+}
+
+tasks.register('runWriteCost', JavaExec) {
+    group = 'application'
+    description = 'Print fsyncs and bytes written per INSERT (SC-007)'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'lite.sqlite.server.queryengine.WriteCostReport'
 }
 
 tasks.register('runAnalytics', JavaExec) {

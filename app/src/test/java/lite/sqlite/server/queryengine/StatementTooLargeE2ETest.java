@@ -54,6 +54,8 @@ class StatementTooLargeE2ETest {
             ok("INSERT INTO wide (" + columns + ") VALUES (" + values + ")");
         }
         assertEquals((long) ROWS * Page.PAGE_SIZE, Files.size(tbl), "precondition: one row per block");
+        engine.close(); // a commit no longer writes pages, so close to get every committed row into the file
+        engine = new QueryEngineImpl(dbDirectory);
         byte[] before = Files.readAllBytes(tbl);
 
         String error = engine.doUpdate("UPDATE wide SET c0 = 'y'").getErrorMessage();

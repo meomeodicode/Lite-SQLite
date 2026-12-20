@@ -10,9 +10,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import lite.sqlite.cli.TableDto;
@@ -55,6 +57,7 @@ import lite.sqlite.server.storage.record.Record;
 import lite.sqlite.server.storage.record.Schema;
 import lite.sqlite.server.storage.record.SlottedRecordPage;
 import lite.sqlite.server.storage.record.SlottedRecordPage.RecordWithSlot;
+import lite.sqlite.server.wal.Recovery;
 import lite.sqlite.server.wal.StatementContext;
 import lite.sqlite.server.wal.WalWriter;
 
@@ -69,8 +72,8 @@ public class QueryEngineImpl implements QueryEngine {
     private final EventEmitter eventEmitter;
     private final CatalogStore catalogStore;
     /**
-     * The write-ahead log; every INSERT, UPDATE and DELETE commits through it (slice A). Set once,
-     * at the end of the constructor; not final only because the pool's WAL-rule callback reads it.
+     * The write-ahead log; every INSERT, UPDATE and DELETE commits through it (slice A). Set once, in
+     * the constructor; not final only because the pool's WAL-rule callback reads it.
      */
     private WalWriter wal;
     /** Held from before the first file is opened until close, so only one engine uses the directory (B09). */
@@ -106,9 +109,10 @@ public class QueryEngineImpl implements QueryEngine {
     }
 
     /**
-     * Opens the engine on {@code dbDirectory} and rebuilds every table listed in the catalog.
+     * Opens the engine on {@code dbDirectory}: catalog, recovery from the log, then the indexes.
      * Fails closed (throws, touches no file) when the catalog is unreadable or lists a table
-     * whose .tbl file is missing (D-007). Tests pass their own store to inject save failures.
+     * whose .tbl file is missing (D-007), or when the log does not fit the tables (D-027). Tests
+     * pass their own store to inject save failures.
      */
     QueryEngineImpl(File dbDirectory, EventEmitter eventEmitter, CatalogStore catalogStore) {
         this(dbDirectory, eventEmitter, catalogStore, RandomAccessFileIO.PROVIDER);
@@ -133,12 +137,14 @@ public class QueryEngineImpl implements QueryEngine {
             }
         });
         try {
-            loadCatalog();
+            Catalog catalog = loadCatalog();
             // After the catalog: a catalog that fails closed must leave the directory untouched (D-007).
-            this.wal = WalWriter.open(io, dbDirectory.toPath().resolve(WalWriter.FILE_NAME));
+            recover();
+            // After recovery: an index or map built from the old pages would not know the recovered rows.
+            buildIndexesAndFreeSpace(catalog);
         } catch (IOException e) {
             releaseAfterFailedOpen();
-            throw new UncheckedIOException("Cannot open the write-ahead log in " + dbDirectory, e);
+            throw new UncheckedIOException("Cannot open database " + dbDirectory + ": " + e.getMessage(), e);
         } catch (RuntimeException | Error e) {
             releaseAfterFailedOpen();
             throw e;
@@ -169,7 +175,41 @@ public class QueryEngineImpl implements QueryEngine {
         }
     }
 
-    private void loadCatalog() {
+    /** Opens the log and applies the committed changes that the table files lack. */
+    private void recover() throws IOException {
+        WalWriter.ExistingLog log = WalWriter.read(io, dbDirectory.toPath().resolve(WalWriter.FILE_NAME));
+        try {
+            Set<String> tableFiles = new HashSet<>();
+            for (String tableName : tables.keySet()) {
+                tableFiles.add(tableName + ".tbl");
+            }
+            Recovery recovery = Recovery.check(log.entries(), tableFiles, fileManager); // changes nothing
+            this.wal = log.start(); // forces the log, which must come before any page is written
+            recovery.apply();
+        } catch (IOException | RuntimeException e) {
+            log.close();
+            throw e;
+        }
+    }
+
+    private void buildIndexesAndFreeSpace(Catalog catalog) throws IOException {
+        for (TableDef def : catalog.tables()) {
+            Table table = tables.get(def.name());
+            for (IndexDef idx : def.indexes()) {
+                try {
+                    TableIndex<?> built = table.buildIndex(idx.name(), idx.columnName(), idx.unique(), idx.maxDegree());
+                    table.addIndex(built);
+                } catch (IOException | RuntimeException e) {
+                    throw new IllegalStateException("Cannot rebuild index '" + idx.name() + "' on table '"
+                            + def.name() + "': " + e.getMessage() + "; refusing to start", e);
+                }
+            }
+            table.buildFreeSpaceMap();
+        }
+    }
+
+    /** Creates the Table objects, still without indexes. */
+    private Catalog loadCatalog() {
         Catalog catalog;
         try {
             catalog = catalogStore.load();
@@ -190,24 +230,16 @@ public class QueryEngineImpl implements QueryEngine {
                 schema.addColumn(column.name(), column.type(), column.maxLength());
             }
             Table table = new Table(schema, bufferPool, def.name(), fileManager);
-            tables.put(def.name(), table); 
-            for (IndexDef idx : def.indexes()) {
-                try {
-                    TableIndex<?> built = table.buildIndex(idx.name(), idx.columnName(), idx.unique(), idx.maxDegree());
-                    table.addIndex(built);
-                } catch (IOException | RuntimeException e) {
-                    throw new IllegalStateException("Cannot rebuild index '" + idx.name() + "' on table '"
-                            + def.name() + "': " + e.getMessage() + "; refusing to start", e);
-                }
-            }
+            tables.put(def.name(), table);
         }
 
         warnAboutOrphans();
+        return catalog;
     }
 
-    /** Closes the .tbl handles without flushing (a failed open must not write any page), then the lock. */
+    /** Closes the log and the .tbl handles without flushing (a failed open must not write any page), then the lock. */
     private void releaseAfterFailedOpen() {
-        try (Closeable heldLock = lock; Closeable tableFiles = fileManager::close) {
+        try (Closeable heldLock = lock; Closeable log = wal; Closeable tableFiles = fileManager::close) {
             // closed in reverse order, the lock last
         } catch (Exception closeFailure) {
             System.err.println("WARNING: could not release files after failed open: " + closeFailure.getMessage());
@@ -315,8 +347,8 @@ public class QueryEngineImpl implements QueryEngine {
 
         try {
             eventEmitter.emit(mutationEvent);
-        } catch (IOException e) {
-            // Keep DB mutation successful even if event publication fails.
+        } catch (IOException | RuntimeException e) {
+            // The mutation is already durable: an error here would make the client retry it (FR-010).
             System.err.println("Failed to emit mutation event: " + e.getMessage());
         }
     }
@@ -596,6 +628,7 @@ public class QueryEngineImpl implements QueryEngine {
             Schema newSchema = createData.getSchemaPresentation().convertToSchema();
             Table newTable = new Table(newSchema, bufferPool, tableName, fileManager);
             fileManager.initializePhysicalTable(newTable);
+            newTable.buildFreeSpaceMap();
 
             catalogStore.save(catalogWith(tableName, newSchema));
 
@@ -699,7 +732,7 @@ public class QueryEngineImpl implements QueryEngine {
             
             Record record = new Record(recordData);
 
-            StatementContext statement = new StatementContext(wal, bufferPool);
+            StatementContext statement = new StatementContext(wal, bufferPool, table::refreshFreeSpace);
             try {
                 table.insertRecord(record, statement);
                 statement.commit(); // the commit point: COMMIT record forced (FR-002)
@@ -707,8 +740,6 @@ public class QueryEngineImpl implements QueryEngine {
                 abort(statement, table);
                 throw e;
             }
-            // D-015: pages still go to disk at every commit until slice B adds recovery.
-            bufferPool.flushAll();
             emitMutationResultEvent(tableName, MutationOperation.INSERT, 1);
 
             return TableDto.forUpdateResult(1);
@@ -758,7 +789,7 @@ public class QueryEngineImpl implements QueryEngine {
             String filename = table.getTableName() + ".tbl";
             int blockCount = fileManager.getBlockCount(filename);
 
-            StatementContext statement = new StatementContext(wal, bufferPool);
+            StatementContext statement = new StatementContext(wal, bufferPool, table::refreshFreeSpace);
             try {
                 for (int blockNum = 0; blockNum < blockCount; blockNum++) {
                     Block block = new Block(filename, blockNum);
@@ -803,7 +834,6 @@ public class QueryEngineImpl implements QueryEngine {
                 abort(statement, table);
                 throw e;
             }
-            bufferPool.flushAll(); // D-015
             emitMutationResultEvent(tableName, MutationOperation.UPDATE, affectedRows);
             return TableDto.forUpdateResult(affectedRows);
         } catch (Exception e) {
@@ -836,7 +866,7 @@ public class QueryEngineImpl implements QueryEngine {
             String filename = table.getTableName() + ".tbl";
             int blockCount = fileManager.getBlockCount(filename);
 
-            StatementContext statement = new StatementContext(wal, bufferPool);
+            StatementContext statement = new StatementContext(wal, bufferPool, table::refreshFreeSpace);
             try {
                 for (int blockNum = 0; blockNum < blockCount; blockNum++) {
                     Block block = new Block(filename, blockNum);
@@ -867,7 +897,6 @@ public class QueryEngineImpl implements QueryEngine {
                 abort(statement, table);
                 throw e;
             }
-            bufferPool.flushAll(); // D-015
             emitMutationResultEvent(tableName, MutationOperation.DELETE, affectedRows);
             return TableDto.forUpdateResult(affectedRows);
         } catch (Exception e) {
