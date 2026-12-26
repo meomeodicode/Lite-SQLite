@@ -363,7 +363,7 @@ public class SlottedRecordPage {
             long lsn = log.logChange(blockId, op, slot, rowBytes);
             page.setLong(Page.PAGE_LSN_OFFSET, lsn);
         } catch (IOException e) {
-            throw new UncheckedIOException("Cannot log " + op + " at " + blockId + " slot " + slot, e);
+            throw new UncheckedIOException("Cannot log " + op + " at " + blockId + " slot " + slot + ": " + e.getMessage(), e);
         }
     }
 

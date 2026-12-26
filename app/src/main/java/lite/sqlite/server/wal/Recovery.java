@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 import lite.sqlite.server.storage.Block;
 import lite.sqlite.server.storage.CorruptPageException;
@@ -28,51 +29,110 @@ import lite.sqlite.server.wal.WalRecord.PageChange;
  *
  * <p>Both passes may run any number of times: a page holds the LSN of its last change, and changes at
  * or below it are skipped.
+ *
+ * <p>Every page of every table is checked (data-model.md "Page check"):
+ * <ul>
+ *   <li>Current or Behind: checksum good; the changes after its LSN are applied.
+ *   <li>Missing: past the end of the file; read as an empty page, then the same.
+ *   <li>Half-written: checksum bad; rebuilt from an empty page with its whole history (D-023).
+ *   <li>Lost: checksum bad and the history does not rebuild it. Refused.
+ *   <li>Ahead: checksum good and its LSN past the end of the log, so the log lost changes the page
+ *       holds, and new records would reuse their LSNs. Refused (FR-013).
+ * </ul>
+ * Reading every page makes opening take time in proportion to the database: fine without a checkpoint.
  */
 public final class Recovery {
 
     private final FileManager files;
     /** Blocks that lack committed changes, with every committed change to them in log order. */
     private final Map<Block, List<WalEntry>> behind;
+    /** Blocks among them whose page on disk is half-written: rebuilt from an empty page. */
+    private final Set<Block> halfWritten;
 
-    private Recovery(FileManager files, Map<Block, List<WalEntry>> behind) {
+    private Recovery(FileManager files, Map<Block, List<WalEntry>> behind, Set<Block> halfWritten) {
         this.files = files;
         this.behind = behind;
+        this.halfWritten = halfWritten;
     }
 
     /**
      * Finds the pages that lack committed changes and proves that the changes can be applied. Throws,
-     * naming the file and position, when the log does not fit the catalog or the pages.
+     * naming the file and position, when the log is damaged or does not fit the catalog or the pages.
      *
      * @param tableFiles file name of every table in the catalog
      */
-    public static Recovery check(List<WalEntry> log, Set<String> tableFiles, FileManager files) throws IOException {
-        Map<Block, List<WalEntry>> behind = new LinkedHashMap<>();
-        for (Map.Entry<Block, List<WalEntry>> page : committedChangesByBlock(log).entrySet()) {
+    public static Recovery check(WalReader.Result log, Set<String> tableFiles, FileManager files) throws IOException {
+        if (log.state() == WalReader.State.DAMAGED) {
+            throw new IllegalStateException(WalWriter.damageMessage(log));
+        }
+        Map<Block, List<WalEntry>> history = committedChangesByBlock(log.entries());
+        Map<String, Integer> blocks = new TreeMap<>();
+        for (String file : tableFiles) {
+            blocks.put(file, files.getBlockCount(file));
+        }
+        for (Map.Entry<Block, List<WalEntry>> page : history.entrySet()) {
             Block block = page.getKey();
             if (!tableFiles.contains(block.getFileName())) {
                 throw new IllegalStateException("wal.log has a committed change for " + block.getFileName() + " (LSN "
                         + page.getValue().get(0).lsn() + "), which is not a table in the catalog; refusing to start");
             }
-            try {
-                if (recoveredPage(files, block, page.getValue()) != null) {
-                    behind.put(block, page.getValue());
+            blocks.merge(block.getFileName(), block.getBlockNum() + 1, Math::max); // Missing blocks
+        }
+
+        Map<Block, List<WalEntry>> behind = new LinkedHashMap<>();
+        Set<Block> halfWritten = new HashSet<>();
+        for (Map.Entry<String, Integer> file : blocks.entrySet()) {
+            for (int blockNum = 0; blockNum < file.getValue(); blockNum++) {
+                Block block = new Block(file.getKey(), blockNum);
+                List<WalEntry> changes = history.getOrDefault(block, List.of());
+                Page page = new Page();
+                try {
+                    files.read(block, page);
+                } catch (CorruptPageException e) {
+                    if (changes.isEmpty()) {
+                        throw lost(block, "wal.log holds no change to it");
+                    }
+                    try {
+                        replay(new Page(), block, changes);
+                    } catch (IllegalStateException doesNotReplay) {
+                        throw lost(block, "its history in wal.log does not rebuild it (" + doesNotReplay.getMessage() + ")");
+                    }
+                    halfWritten.add(block);
+                    behind.put(block, changes);
+                    continue;
                 }
-            } catch (CorruptPageException e) {
-                // Left as it is: every statement that reads the page reports it. T043 rebuilds it (D-023).
-                System.err.println("WARNING: " + e.getMessage() + "; not recovered");
+                long pageLsn = page.getLong(Page.PAGE_LSN_OFFSET);
+                if (pageLsn > log.validEnd()) {
+                    throw new IllegalStateException(block.getFileName() + " block " + blockNum + " is ahead of wal.log: its page LSN is "
+                            + pageLsn + " but the log ends at " + log.validEnd() + ", so the log lost changes; refusing to start");
+                }
+                if (!changes.isEmpty() && replay(page, block, changes)) {
+                    behind.put(block, changes);
+                }
             }
         }
-        return new Recovery(files, behind);
+        for (Block block : halfWritten) {
+            System.err.println("WARNING: " + block.getFileName() + " block " + block.getBlockNum()
+                    + " is half-written; rebuilding it from wal.log");
+        }
+        return new Recovery(files, behind, halfWritten);
+    }
+
+    private static IllegalStateException lost(Block block, String why) {
+        return new IllegalStateException(block.getFileName() + " block " + block.getBlockNum()
+                + " fails its checksum and cannot be rebuilt: " + why + "; refusing to start");
     }
 
     /** Writes the recovered pages. No fsync: until a later one, the log still holds every change. */
     public void apply() throws IOException {
-        for (Map.Entry<Block, List<WalEntry>> page : behind.entrySet()) {
-            Page recovered = recoveredPage(files, page.getKey(), page.getValue());
-            if (recovered != null) {
-                files.write(page.getKey(), recovered);
+        for (Map.Entry<Block, List<WalEntry>> entry : behind.entrySet()) {
+            Block block = entry.getKey();
+            Page page = new Page();
+            if (!halfWritten.contains(block)) {
+                files.read(block, page);
             }
+            replay(page, block, entry.getValue());
+            files.write(block, page);
         }
     }
 
@@ -94,15 +154,13 @@ public final class Recovery {
     }
 
     /**
-     * The page on disk with the changes it lacks, or null when it lacks none. A block past the end of
-     * the file reads as an empty page, so a lost block needs no special case.
+     * Applies to {@code page} the changes after its LSN; false when it lacks none. Throws, naming the
+     * block, when a change does not land in its logged slot (FR-005).
      */
-    private static Page recoveredPage(FileManager files, Block block, List<WalEntry> changes) throws IOException {
-        Page page = new Page();
-        files.read(block, page);
+    private static boolean replay(Page page, Block block, List<WalEntry> changes) {
         long pageLsn = page.getLong(Page.PAGE_LSN_OFFSET);
         if (changes.get(changes.size() - 1).lsn() <= pageLsn) {
-            return null;
+            return false;
         }
         SlottedRecordPage records = new SlottedRecordPage(page, null, block, null); // redo works on raw rows: no schema
         for (WalEntry entry : changes) {
@@ -117,6 +175,6 @@ public final class Recovery {
                         + " from wal.log: " + e.getMessage() + "; refusing to start", e);
             }
         }
-        return page;
+        return true;
     }
 }

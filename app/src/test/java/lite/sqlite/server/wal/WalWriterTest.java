@@ -2,6 +2,7 @@ package lite.sqlite.server.wal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -109,5 +110,47 @@ class WalWriterTest {
         }
         assertEquals(34, Files.size(walFile()));
         assertEquals(34, ByteBuffer.wrap(Files.readAllBytes(walFile())).capacity());
+    }
+
+    /** FR-011, T041: a write past the size limit fails, changes nothing, and the log still opens. */
+    @Test
+    void writePastTheSizeLimitFailsAndChangesNothing() throws IOException {
+        try (WalWriter w = WalWriter.open(RandomAccessFileIO.PROVIDER, walFile())) {
+            w.setSizeLimit(60);
+            long lsn = w.append(new Commit(1));
+            lsn = w.append(new Commit(2)); // 34 bytes
+            w.forceUpTo(lsn);
+            long end = lsn;
+            IOException full = assertThrows(IOException.class, () -> w.append(PageChange.insert(3, "t.tbl", 0, 0, new byte[20])));
+            assertTrue(full.getMessage().contains("log is full"), full.getMessage());
+            assertEquals(end, w.appendedLsn(), "nothing was buffered");
+            assertEquals(end, w.append(new Commit(4)) - 17, "a record that fits is still accepted");
+        }
+        assertEquals(List.of(new Commit(1), new Commit(2)), readBack().subList(0, 2));
+        try (WalWriter reopened = WalWriter.open(RandomAccessFileIO.PROVIDER, walFile())) {
+            assertEquals(34, reopened.appendedLsn(), "the unforced record was dropped, the rest opens");
+        }
+    }
+
+    /** D-026: the writer itself never cuts a DAMAGED log, whoever opens it. */
+    @Test
+    void damagedLogIsRefusedAndLeftAsItIs() throws IOException {
+        try (WalWriter w = WalWriter.open(RandomAccessFileIO.PROVIDER, walFile())) {
+            long lsn = 0;
+            for (long id = 1; id <= 3; id++) {
+                w.append(PageChange.insert(id, "t.tbl", 0, (int) id - 1, new byte[] {1}));
+                lsn = w.append(new Commit(id));
+            }
+            w.forceUpTo(lsn);
+        }
+        byte[] bytes = Files.readAllBytes(walFile());
+        bytes[12] ^= 0x01; // inside the first record; two intact commits follow
+        Files.write(walFile(), bytes);
+
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> WalWriter.open(RandomAccessFileIO.PROVIDER, walFile()).close());
+        assertTrue(e.getMessage().contains("offset 0"), e.getMessage());
+        assertEquals(List.of(), readBack(), "the reader stops at the damage");
+        assertTrue(Arrays.equals(bytes, Files.readAllBytes(walFile())), "the log was changed");
     }
 }

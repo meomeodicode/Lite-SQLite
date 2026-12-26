@@ -24,6 +24,8 @@ import lite.sqlite.server.storage.io.FileIOProvider;
 public final class WalWriter implements LogForcer, Closeable {
 
     public static final String FILE_NAME = "wal.log";
+    /** FR-011. Without a checkpoint (D-031) this is a lifetime limit: then the database only reads. */
+    public static final long DEFAULT_SIZE_LIMIT = 1L << 30;
 
     private final FileIO file;
     private final ByteArrayOutputStream tail = new ByteArrayOutputStream();
@@ -32,6 +34,7 @@ public final class WalWriter implements LogForcer, Closeable {
     private long appendedLsn;
     private long durableLsn;
     private long nextStatementId;
+    private long sizeLimit = DEFAULT_SIZE_LIMIT;
     private IOException failure;
 
     private WalWriter(FileIO file, long end, long nextStatementId) {
@@ -59,18 +62,25 @@ public final class WalWriter implements LogForcer, Closeable {
             return contents.entries();
         }
 
+        public WalReader.Result contents() {
+            return contents;
+        }
+
         /**
          * Cuts a torn tail (D-021) and makes the log durable. The writer appends after the last intact
          * record and continues statement ids after the highest one in the log, so ids stay unique across
          * restarts (research R-6).
          */
         public WalWriter start() throws IOException {
+            if (contents.state() == WalReader.State.DAMAGED) { // cutting it would erase acknowledged commits
+                throw new IllegalStateException(damageMessage(contents));
+            }
             long maxId = 0;
             for (WalEntry e : contents.entries()) {
                 maxId = Math.max(maxId, e.record().statementId());
             }
-            // D-021: a crash can leave half a record at the end. The reader stops there, so anything
-            // appended after it would never be read again.
+            // D-021, D-026: a crash can leave an unfinished write at the end. The reader stops there, so
+            // anything appended after it would never be read again.
             long validEnd = contents.validEnd();
             if (file.size() > validEnd) {
                 file.truncate(validEnd);
@@ -85,6 +95,12 @@ public final class WalWriter implements LogForcer, Closeable {
         public void close() throws IOException {
             file.close();
         }
+    }
+
+    /** Why a DAMAGED log is refused, naming the file and offset (FR-014). */
+    public static String damageMessage(WalReader.Result contents) {
+        return FILE_NAME + " is damaged at offset " + contents.validEnd() + ": " + contents.commitsAfter()
+                + " intact commits follow the bad record, so it is not an unfinished write; refusing to start";
     }
 
     /** Opens or creates the log and reads it, without changing it. */
@@ -118,6 +134,9 @@ public final class WalWriter implements LogForcer, Closeable {
     public synchronized long append(WalRecord record) throws IOException {
         checkUsable();
         byte[] bytes = WalCodec.encode(record);
+        if (appendedLsn + bytes.length > sizeLimit) { // refused before buffering: nothing changes (FR-011)
+            throw new IOException("the log is full (" + sizeLimit + " bytes); the database accepts no more writes");
+        }
         tail.write(bytes, 0, bytes.length);
         appendedLsn += bytes.length;
         return appendedLsn;
@@ -146,6 +165,11 @@ public final class WalWriter implements LogForcer, Closeable {
             failure = e instanceof IOException io ? io : new IOException(e);
             throw new IOException("WAL write or fsync failed; the log is unusable until restart", e);
         }
+    }
+
+    /** For tests: a small limit instead of {@link #DEFAULT_SIZE_LIMIT}. */
+    public synchronized void setSizeLimit(long bytes) {
+        sizeLimit = bytes;
     }
 
     public synchronized long durableLsn() {

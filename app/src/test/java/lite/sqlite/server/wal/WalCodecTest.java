@@ -86,4 +86,19 @@ class WalCodecTest {
         assertEquals("users.tbl", new String(name, java.nio.charset.StandardCharsets.US_ASCII));
         assertEquals(9, ByteBuffer.wrap(bytes).getShort(17));
     }
+
+    /** No real record is longer than MAX_LENGTH, so such a length ends the log even under a valid CRC. */
+    @Test
+    void lengthPastTheLargestRecordIsNotARecord() {
+        int length = WalCodec.MAX_LENGTH + 1;
+        ByteBuffer b = ByteBuffer.allocate(WalCodec.HEADER + length);
+        b.putInt(length).putInt(0).put((byte) 1).putLong(7);
+        byte[] bytes = b.array();
+        CRC32C crc = new CRC32C();
+        crc.update(bytes, 0, 4);
+        crc.update(bytes, WalCodec.HEADER, length);
+        b.putInt(4, (int) crc.getValue());
+
+        assertNull(WalCodec.decode(bytes, 0));
+    }
 }

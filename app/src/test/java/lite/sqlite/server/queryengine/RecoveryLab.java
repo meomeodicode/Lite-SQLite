@@ -76,6 +76,7 @@ public final class RecoveryLab {
             case "log-first" -> logFirst();
             case "page-lsn" -> pageLsn();
             case "emptied-log" -> emptiedLog();
+            case "half-written" -> halfWritten();
             case "check-first" -> checkFirst();
             case "ghost-table" -> ghostTable();
             case "map-lies" -> mapLies();
@@ -168,6 +169,9 @@ public final class RecoveryLab {
         step("Power loss during recovery. Of " + images + " simulated outcomes, the whole page reached the disk in "
                 + written + ", and in " + ahead + " of those it is ahead of the log", "", "crash");
         open();
+        if (db == null) {
+            return false; // since T043 a page ahead of the log is refused: no silent loss, but no database either
+        }
         sql("INSERT INTO users (id, name) VALUES (3, 'ann')");
         boolean acknowledged = lastError == null;
         powerLoss();
@@ -190,18 +194,41 @@ public final class RecoveryLab {
         sql(BOB);
         close();
         disk.crash(); // everything is fsynced; this only releases the file handles
-        if (broken) {
-            Files.write(dir.resolve("wal.log"), new byte[0]);
-        }
+        Files.write(dir.resolve("wal.log"), new byte[0]);
         disk = new SimulatedDisk();
-        if (broken) {
-            step("Someone empties wal.log to save disk space", "", "");
-        }
+        step("Someone empties wal.log to save disk space", "", "");
         open();
+        if (db == null) {
+            return true; // refused before anything could be lost
+        }
         sql("INSERT INTO users (id, name) VALUES (3, 'carol')");
         powerLoss();
         open();
         return rows().contains("3 carol");
+    }
+
+    private boolean halfWritten() throws Exception {
+        create();
+        for (int id = 1; id <= 5; id++) {
+            sql("INSERT INTO users (id, name) VALUES (" + id + ", 'row" + id + "')");
+        }
+        powerLoss();
+        open(); // recovery writes block 0, without an fsync
+        SimulatedDisk running = disk;
+        Path torn = null;
+        for (int seed = 0; torn == null && seed < 200; seed++) {
+            Path image = root.resolve("image-" + seed);
+            running.imageAfterPowerLoss(seed, image);
+            torn = new Page(Arrays.copyOf(Files.readAllBytes(image.resolve("users.tbl")), Page.PAGE_SIZE)).verifyChecksum()
+                    ? null : image;
+        }
+        running.crash();
+        dir = torn;
+        disk = new SimulatedDisk();
+        db = null;
+        step("Power loss while that page is written: only some of its sectors reach the disk", "", "crash");
+        open();
+        return rows().size() == 5;
     }
 
     private boolean checkFirst() throws Exception {

@@ -183,7 +183,7 @@ public class QueryEngineImpl implements QueryEngine {
             for (String tableName : tables.keySet()) {
                 tableFiles.add(tableName + ".tbl");
             }
-            Recovery recovery = Recovery.check(log.entries(), tableFiles, fileManager); // changes nothing
+            Recovery recovery = Recovery.check(log.contents(), tableFiles, fileManager); // changes nothing
             this.wal = log.start(); // forces the log, which must come before any page is written
             recovery.apply();
         } catch (IOException | RuntimeException e) {
@@ -257,6 +257,10 @@ public class QueryEngineImpl implements QueryEngine {
                 System.err.println("WARNING: " + file + " has no catalog entry; it is not loaded and is left untouched");
             }
         }
+    }
+
+    void setLogSizeLimitForTest(long bytes) {
+        wal.setSizeLimit(bytes);
     }
 
     /** Test seam: the live Table object, so E2E tests can see index state the SQL surface hides. */

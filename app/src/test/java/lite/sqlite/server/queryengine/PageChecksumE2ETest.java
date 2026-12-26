@@ -42,6 +42,7 @@ class PageChecksumE2ETest {
         assertNull(writer.doUpdate("CREATE TABLE t (id INTEGER, name VARCHAR(20))").getErrorMessage());
         assertNull(writer.doUpdate("INSERT INTO t (id, name) VALUES (1, 'alice')").getErrorMessage());
         assertNull(writer.doUpdate("INSERT INTO t (id, name) VALUES (2, 'bob')").getErrorMessage());
+        createFiller(writer);
         writer.close();
     }
 
@@ -50,6 +51,27 @@ class PageChecksumE2ETest {
         if (engine != null) {
             engine.close();
         }
+    }
+
+    /**
+     * Since T043 open rebuilds a page that fails its checksum, so damage must come after open (R-10).
+     * Open leaves the table's pages in the 50-frame pool; reading 55 one-row blocks twice pushes them
+     * out, so the next statement reads the damaged page from disk.
+     */
+    private static void createFiller(QueryEngineImpl engine) {
+        String columns = java.util.stream.IntStream.range(0, 15).mapToObj(i -> "c" + i).collect(java.util.stream.Collectors.joining(", "));
+        String value = "'" + "x".repeat(250) + "'";
+        String values = java.util.stream.IntStream.range(0, 15).mapToObj(i -> value).collect(java.util.stream.Collectors.joining(", "));
+        assertNull(engine.doUpdate("CREATE TABLE filler (" + columns.replace(",", " VARCHAR(255),") + " VARCHAR(255))").getErrorMessage());
+        for (int row = 0; row < 55; row++) {
+            assertNull(engine.doUpdate("INSERT INTO filler (" + columns + ") VALUES (" + values + ")").getErrorMessage());
+        }
+    }
+
+    private static QueryEngineImpl openWithPagesOutOfThePool(java.io.File dbDirectory) {
+        QueryEngineImpl engine = new QueryEngineImpl(dbDirectory);
+        assertNull(engine.doQuery("SELECT * FROM filler").getErrorMessage());
+        return engine;
     }
 
     private void flipByte(long offset) throws Exception {
@@ -68,13 +90,16 @@ class PageChecksumE2ETest {
         assertEquals(List.of(List.of("1", "alice"), List.of("2", "bob")), engine.doQuery("SELECT * FROM t").getRows());
     }
 
-    /** 0: record count; 17: inside the checksum; 40: slot directory; 4090: record data at the page end. */
+    /**
+     * 0: record count; 17: inside the checksum; 40: slot directory; 4090: record data at the page end.
+     * The damage comes after open (T045): open would rebuild the page from the log.
+     */
     @Test
     @DisplayName("flipped byte: SELECT errors and names t.tbl block 0")
     void flippedByteIsReported() throws Exception {
         for (long offset : new long[] {0, 17, 40, 4090}) {
+            engine = openWithPagesOutOfThePool(dbDirectory);
             flipByte(offset);
-            engine = new QueryEngineImpl(dbDirectory);
 
             TableDto result = engine.doQuery("SELECT * FROM t");
 
@@ -91,10 +116,10 @@ class PageChecksumE2ETest {
     @Test
     @DisplayName("flipped byte: INSERT errors, names the page, and leaves the file unchanged")
     void insertNamesCorruptPage() throws Exception {
+        engine = openWithPagesOutOfThePool(dbDirectory); // the damage comes after open (T045)
         flipByte(4090);
         Path tbl = dbDirectory.toPath().resolve("t.tbl");
         byte[] before = Files.readAllBytes(tbl);
-        engine = new QueryEngineImpl(dbDirectory);
 
         String error = engine.doUpdate("INSERT INTO t (id, name) VALUES (3, 'carol')").getErrorMessage();
 

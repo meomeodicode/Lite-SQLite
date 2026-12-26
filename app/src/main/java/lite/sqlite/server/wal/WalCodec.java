@@ -4,6 +4,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.zip.CRC32C;
 
+import lite.sqlite.server.storage.Page;
+
 import lite.sqlite.server.wal.WalRecord.Commit;
 import lite.sqlite.server.wal.WalRecord.PageChange;
 import lite.sqlite.server.wal.WalRecord.Type;
@@ -28,6 +30,11 @@ public final class WalCodec {
     static final int HEADER = 8;
     /** Smallest {@code length}: type + statementId (a COMMIT). */
     static final int MIN_LENGTH = 1 + 8;
+    /**
+     * Largest {@code length}: an INSERT with the longest file name and a row as large as a page. A
+     * larger value is never a record, which keeps the scan past damage (WalReader) cheap.
+     */
+    static final int MAX_LENGTH = MIN_LENGTH + 2 + 0xFFFF + 4 + 4 + 4 + Page.PAGE_SIZE;
 
     /** A decoded record and how many bytes it took. */
     public record Decoded(WalRecord record, int size) {}
@@ -48,6 +55,9 @@ public final class WalCodec {
             }
         }
 
+        if (length > MAX_LENGTH) {
+            throw new IllegalArgumentException("record too long: " + length + " bytes");
+        }
         ByteBuffer b = ByteBuffer.allocate(HEADER + length);
         b.putInt(length);
         b.putInt(0); // CRC, filled in below
@@ -82,7 +92,7 @@ public final class WalCodec {
         }
         ByteBuffer b = ByteBuffer.wrap(log);
         int length = b.getInt(offset);
-        if (length < MIN_LENGTH || length > available - HEADER) {
+        if (length < MIN_LENGTH || length > MAX_LENGTH || length > available - HEADER) {
             return null;
         }
         if (b.getInt(offset + 4) != crc(log, offset, length)) {

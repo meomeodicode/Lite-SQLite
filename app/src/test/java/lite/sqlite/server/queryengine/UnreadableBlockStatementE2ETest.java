@@ -58,7 +58,7 @@ class UnreadableBlockStatementE2ETest {
     void updateWithChecksumMismatch() throws IOException {
         Path tbl = threeBlockTable();
 
-        assertStatementChangesNothing("UPDATE t SET pad = 'changed'", tbl, flipLastByte(tbl, 1), "corrupt page");
+        assertStatementChangesNothing("UPDATE t SET pad = 'changed'", tbl, () -> flipLastByte(tbl, 1), "corrupt page");
     }
 
     @Test
@@ -66,7 +66,7 @@ class UnreadableBlockStatementE2ETest {
     void deleteWithChecksumMismatch() throws IOException {
         Path tbl = threeBlockTable();
 
-        assertStatementChangesNothing("DELETE FROM t", tbl, flipLastByte(tbl, 1), "corrupt page");
+        assertStatementChangesNothing("DELETE FROM t", tbl, () -> flipLastByte(tbl, 1), "corrupt page");
     }
 
     @Test
@@ -74,7 +74,7 @@ class UnreadableBlockStatementE2ETest {
     void updateWithUndecodableBlock() throws IOException {
         Path tbl = threeBlockTable();
 
-        assertStatementChangesNothing("UPDATE t SET pad = 'changed'", tbl, breakSlot(tbl, 1), "page boundary");
+        assertStatementChangesNothing("UPDATE t SET pad = 'changed'", tbl, () -> breakSlot(tbl, 1), "page boundary");
     }
 
     @Test
@@ -82,7 +82,7 @@ class UnreadableBlockStatementE2ETest {
     void deleteWithUndecodableBlock() throws IOException {
         Path tbl = threeBlockTable();
 
-        assertStatementChangesNothing("DELETE FROM t", tbl, breakSlot(tbl, 1), "page boundary");
+        assertStatementChangesNothing("DELETE FROM t", tbl, () -> breakSlot(tbl, 1), "page boundary");
     }
 
     /**
@@ -97,7 +97,7 @@ class UnreadableBlockStatementE2ETest {
     void deleteOnTableLargerThanPool() throws IOException {
         Path tbl = tableOfOneRowPerBlock(55);
 
-        assertStatementChangesNothing("DELETE FROM wide", tbl, flipLastByte(tbl, 52), "statement too large");
+        assertStatementChangesNothing("DELETE FROM wide", tbl, () -> flipLastByte(tbl, 52), "statement too large");
     }
 
     private Path threeBlockTable() throws IOException {
@@ -106,6 +106,7 @@ class UnreadableBlockStatementE2ETest {
         for (int id = 1; Files.size(tbl) <= 2 * Page.PAGE_SIZE; id++) {
             run("INSERT INTO t (id, pad) VALUES (" + id + ", '" + PAD + "')");
         }
+        createFiller(engine);
         engine.close();
         engine = null;
         return tbl;
@@ -118,6 +119,7 @@ class UnreadableBlockStatementE2ETest {
         String value = "'" + "x".repeat(250) + "'";
         String values = IntStream.range(0, 15).mapToObj(i -> value).collect(Collectors.joining(", "));
         run("CREATE TABLE wide (" + columns.replace(",", " VARCHAR(255),") + " VARCHAR(255))");
+        createFiller(engine);
         for (int row = 0; row < rows; row++) {
             run("INSERT INTO wide (" + columns + ") VALUES (" + values + ")");
         }
@@ -131,23 +133,58 @@ class UnreadableBlockStatementE2ETest {
         assertNull(engine.doUpdate(sql).getErrorMessage(), sql);
     }
 
+    @FunctionalInterface
+    private interface Damage {
+        byte[] apply() throws IOException;
+    }
+
     private byte[] flipLastByte(Path tbl, int blockNum) throws IOException {
         byte[] bytes = Files.readAllBytes(tbl);
         bytes[(blockNum + 1) * Page.PAGE_SIZE - 1] ^= 0x01;
-        Files.write(tbl, bytes);
+        rewrite(tbl, bytes);
         return bytes;
     }
 
     private byte[] breakSlot(Path tbl, int blockNum) throws IOException {
         byte[] bytes = Files.readAllBytes(tbl);
         PageDamage.breakFirstSlot(bytes, blockNum);
-        Files.write(tbl, bytes);
+        rewrite(tbl, bytes);
         return bytes;
     }
 
-    private void assertStatementChangesNothing(String sql, Path tbl, byte[] damaged, String expectedCause)
+    /** In place, without truncating: the engine has the file open. */
+    private static void rewrite(Path file, byte[] bytes) throws IOException {
+        try (java.io.RandomAccessFile out = new java.io.RandomAccessFile(file.toFile(), "rw")) {
+            out.write(bytes);
+        }
+    }
+
+    /**
+     * Since T043 open rebuilds a page that fails its checksum, so damage must come after open (R-10).
+     * Open leaves the table's pages in the 50-frame pool; reading 55 one-row blocks twice pushes them
+     * out, so the next statement reads the damaged page from disk.
+     */
+    private static void createFiller(QueryEngineImpl engine) {
+        String columns = java.util.stream.IntStream.range(0, 15).mapToObj(i -> "c" + i).collect(java.util.stream.Collectors.joining(", "));
+        String value = "'" + "x".repeat(250) + "'";
+        String values = java.util.stream.IntStream.range(0, 15).mapToObj(i -> value).collect(java.util.stream.Collectors.joining(", "));
+        assertNull(engine.doUpdate("CREATE TABLE filler (" + columns.replace(",", " VARCHAR(255),") + " VARCHAR(255))").getErrorMessage());
+        for (int row = 0; row < 55; row++) {
+            assertNull(engine.doUpdate("INSERT INTO filler (" + columns + ") VALUES (" + values + ")").getErrorMessage());
+        }
+    }
+
+    private static QueryEngineImpl openWithPagesOutOfThePool(java.io.File dbDirectory) {
+        QueryEngineImpl engine = new QueryEngineImpl(dbDirectory);
+        assertNull(engine.doQuery("SELECT * FROM filler").getErrorMessage());
+        return engine;
+    }
+
+    /** The damage is done after open (T045): open would rebuild a page that fails its checksum. */
+    private void assertStatementChangesNothing(String sql, Path tbl, Damage damage, String expectedCause)
             throws IOException {
-        engine = new QueryEngineImpl(dbDirectory);
+        engine = openWithPagesOutOfThePool(dbDirectory);
+        byte[] damaged = damage.apply();
 
         String error = engine.doUpdate(sql).getErrorMessage();
 
