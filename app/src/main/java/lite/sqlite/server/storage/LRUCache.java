@@ -18,20 +18,19 @@ public class LRUCache<K,V> {
         Deque<Long> accessedTime;
         int maxHistory = 0;
 
-        CacheEntry(K key, V value, int maxHistory) {
+        CacheEntry(K key, V value, int maxHistory, long now) {
             this.key = key;
             this.value = value;
             this.maxHistory = maxHistory;
             this.accessedTime = new ArrayDeque<>(maxHistory);
-            recordAccess();
+            recordAccess(now);
         }
 
-        public void recordAccess() {
-            long accessTime = System.currentTimeMillis();
+        public void recordAccess(long now) {
             if (accessedTime.size() >= maxHistory) {
                 accessedTime.removeFirst();
             }
-            accessedTime.addLast(accessTime);
+            accessedTime.addLast(now);
         }
 
         public long getKthAccessTime() {
@@ -64,6 +63,8 @@ public class LRUCache<K,V> {
     private int capacity;
     private final int k;
     private final ReentrantReadWriteLock lock;
+    /** Counts accesses. Not the wall clock: ties within a millisecond made the victim differ between runs. */
+    private long clock;
     
     int hits = 0, misses = 0;
 
@@ -93,7 +94,7 @@ public class LRUCache<K,V> {
             hits++;
             V nodeValue = node.getData().value;
             lruList.moveToLast(node);
-            node.getData().recordAccess();
+            node.getData().recordAccess(++clock);
             return nodeValue;
         } catch (Exception e) {
             // throw new RuntimeErrorException(e, "Get error LRU cache");
@@ -109,7 +110,7 @@ public class LRUCache<K,V> {
             Node<CacheEntry<K,V>> existingNode = hashTable.get(key);
             if (existingNode != null) {
                 existingNode.getData().value = value;
-                existingNode.getData().recordAccess();
+                existingNode.getData().recordAccess(++clock);
                 lruList.moveToLast(existingNode);
                 return;
             }
@@ -118,7 +119,7 @@ public class LRUCache<K,V> {
                 evict();
             }
             
-            CacheEntry<K,V> newEntry = new CacheEntry<K,V>(key, value, k);
+            CacheEntry<K,V> newEntry = new CacheEntry<K,V>(key, value, k, ++clock);
             Node<CacheEntry<K,V>> newNode = lruList.addLast(newEntry);
             hashTable.put(key, newNode);     
         } catch (Exception e) {
@@ -135,7 +136,7 @@ public class LRUCache<K,V> {
         
         Node<CacheEntry<K,V>> victim = null;
         long oldestAccessTime = Long.MAX_VALUE;
-        long currentTime = System.currentTimeMillis();
+        long currentTime = clock;
         
         Node<CacheEntry<K,V>> current = lruList.getFirstNode();
         while (current != null) {
