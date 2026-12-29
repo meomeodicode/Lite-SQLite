@@ -206,6 +206,7 @@ class RecoveryIdempotenceTest {
             open(db, second);
             Path torn = null;
             for (int seed = 0; torn == null; seed++) {
+                assertTrue(seed < 200, "recovery wrote no page that could tear"); // else a broken redo loops forever
                 Path image = tempDir.resolve("image-" + images++);
                 second.imageAfterPowerLoss(seed, image);
                 torn = hasTornPage(image) ? image : null;

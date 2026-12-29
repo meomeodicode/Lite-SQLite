@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.function.Consumer;
 
 import lite.sqlite.server.storage.buffer.LogForcer;
 import lite.sqlite.server.storage.io.FileIO;
@@ -36,6 +37,8 @@ public final class WalWriter implements LogForcer, Closeable {
     private long nextStatementId;
     private long sizeLimit = DEFAULT_SIZE_LIMIT;
     private IOException failure;
+    /** Told about every appended record, for display; null (the default) when nobody watches. */
+    private Consumer<WalEntry> appendListener;
 
     private WalWriter(FileIO file, long end, long nextStatementId) {
         this.file = file;
@@ -139,6 +142,9 @@ public final class WalWriter implements LogForcer, Closeable {
         }
         tail.write(bytes, 0, bytes.length);
         appendedLsn += bytes.length;
+        if (appendListener != null) {
+            appendListener.accept(new WalEntry(appendedLsn, record));
+        }
         return appendedLsn;
     }
 
@@ -165,6 +171,11 @@ public final class WalWriter implements LogForcer, Closeable {
             failure = e instanceof IOException io ? io : new IOException(e);
             throw new IOException("WAL write or fsync failed; the log is unusable until restart", e);
         }
+    }
+
+    /** {@code listener} runs inside {@link #append}: it must be quick and must not throw. */
+    public synchronized void setAppendListener(Consumer<WalEntry> listener) {
+        appendListener = listener;
     }
 
     /** For tests: a small limit instead of {@link #DEFAULT_SIZE_LIMIT}. */

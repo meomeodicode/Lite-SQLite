@@ -3,6 +3,8 @@ package lite.sqlite.server.storage.buffer;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 
@@ -20,6 +22,8 @@ public class BufferPool {
     private final Deque<Frame> freeFrames;
     private final ReentrantReadWriteLock lock;
     private final LogForcer wal;
+    /** Told about every pinned block, for display; null (the default) when nobody watches. */
+    private Consumer<Block> pinListener;
 
     /** A pool without a log: the WAL rule is a no-op. For tools and unit tests. */
     public BufferPool(int poolCapacity, FileManager fManager) {
@@ -44,6 +48,9 @@ public class BufferPool {
         lock.writeLock().lock();
         try {
             Frame frame = cache.get(block);
+            if (pinListener != null) {
+                pinListener.accept(block);
+            }
             
             if (frame != null) {
                 frame.pin();
@@ -224,6 +231,26 @@ public class BufferPool {
         return victimFrame;
     }
     
+    /** {@code listener} runs under the pool's lock: it must be quick and must not call the pool. */
+    public void setPinListener(Consumer<Block> listener) {
+        lock.writeLock().lock();
+        try {
+            pinListener = listener;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** Visits each cached block and whether it is dirty. Does not count as an access, so eviction order is unchanged. */
+    public void forEachCached(BiConsumer<Block, Boolean> action) {
+        lock.readLock().lock();
+        try {
+            cache.forEachValue(frame -> action.accept(frame.getBlockId(), frame.isDirty()));
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
     public double getHitRatio() {
         return cache.getHitRatio(); 
     }

@@ -396,7 +396,7 @@ public class Table implements Iterable<Record> {
                 return null;
             }
             
-            return new Record(values);
+            return new Record(values, block, rid.getSlotNumber());
         } finally {
             bufferPool.unpinBlock(block);
         }
@@ -515,7 +515,7 @@ public class Table implements Iterable<Record> {
             }
             
             RecordWithSlot rws = currentRecords.get(currentRecordIndex++);
-            return new Record(rws.getRecord());
+            return new Record(rws.getRecord(), rws.getBlock(), rws.getSlot());
         }
     }
 }

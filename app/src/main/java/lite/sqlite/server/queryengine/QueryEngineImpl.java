@@ -17,6 +17,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+import lite.sqlite.cli.RowAddress;
 import lite.sqlite.cli.TableDto;
 import lite.sqlite.events.NoOpEventEmitter;
 import lite.sqlite.events.api.EventEmitter;
@@ -59,6 +60,7 @@ import lite.sqlite.server.storage.record.SlottedRecordPage;
 import lite.sqlite.server.storage.record.SlottedRecordPage.RecordWithSlot;
 import lite.sqlite.server.wal.Recovery;
 import lite.sqlite.server.wal.StatementContext;
+import lite.sqlite.server.wal.WalEntry;
 import lite.sqlite.server.wal.WalWriter;
 
 
@@ -78,6 +80,11 @@ public class QueryEngineImpl implements QueryEngine {
     private WalWriter wal;
     /** Held from before the first file is opened until close, so only one engine uses the directory (B09). */
     private final Closeable lock;
+
+    /** What the last statement did; null (the default) until {@link #startTracing}. */
+    private EngineTrace trace;
+    /** The log's newest records from before this open, so a trace can show them. */
+    private List<WalEntry> logBeforeOpen = List.of();
 
     static final String LOCK_FILE_NAME = "db.lock";
 
@@ -186,6 +193,8 @@ public class QueryEngineImpl implements QueryEngine {
             Recovery recovery = Recovery.check(log.contents(), tableFiles, fileManager); // changes nothing
             this.wal = log.start(); // forces the log, which must come before any page is written
             recovery.apply();
+            List<WalEntry> old = log.entries();
+            this.logBeforeOpen = List.copyOf(old.subList(Math.max(0, old.size() - EngineTrace.LOG_LINES), old.size()));
         } catch (IOException | RuntimeException e) {
             log.close();
             throw e;
@@ -259,6 +268,34 @@ public class QueryEngineImpl implements QueryEngine {
         }
     }
 
+    /** Starts recording what each statement does, for {@link #snapshot}. Off by default: only a display needs it. */
+    public void startTracing() {
+        trace = new EngineTrace(logBeforeOpen);
+        bufferPool.setPinListener(trace::pinned);
+        wal.setAppendListener(trace::logged);
+    }
+
+    /** The engine now and the last statement's trace. Reads no page. */
+    public EngineSnapshot snapshot() {
+        if (trace == null) {
+            throw new IllegalStateException("call startTracing() first");
+        }
+        return trace.snapshot(bufferPool, tables.values());
+    }
+
+    private void beginTrace() {
+        if (trace != null) {
+            trace.begin();
+        }
+    }
+
+    private void traceAccess(Table table, TableIndex<?> index) throws IOException {
+        if (trace != null) {
+            trace.accessed(table.getTableName(), index == null ? null : index.getIndexName(),
+                    fileManager.getBlockCount(table.getTableName() + ".tbl"));
+        }
+    }
+
     void setLogSizeLimitForTest(long bytes) {
         wal.setSizeLimit(bytes);
     }
@@ -280,6 +317,7 @@ public class QueryEngineImpl implements QueryEngine {
      */
     @Override
     public TableDto doQuery(String sql) {
+        beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
             Object command = parser.queryCmd();
@@ -302,6 +340,7 @@ public class QueryEngineImpl implements QueryEngine {
      */
     @Override
     public TableDto doUpdate(String sql) {
+        beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
             Object command = parser.updateCmd();
@@ -330,6 +369,7 @@ public class QueryEngineImpl implements QueryEngine {
      */
     @Override
     public TableDto doCreateIndex(String sql) {
+        beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
             Object command = parser.indexCmd();
@@ -440,6 +480,7 @@ public class QueryEngineImpl implements QueryEngine {
             }
 
             List<List<String>> resultRows = new ArrayList<>();
+            List<RowAddress> addresses = new ArrayList<>();
             for (Record record : filteredRows) {
                 List<String> resultRow = new ArrayList<>();
                 Object[] values = record.getValues();
@@ -449,9 +490,12 @@ public class QueryEngineImpl implements QueryEngine {
                     resultRow.add(value != null ? value.toString() : "NULL");
                 }
                 resultRows.add(resultRow);
+                addresses.add(new RowAddress(record.getBlock().getBlockNum(), record.getSlot()));
         }
         
-        return new TableDto(selectedColumns, resultRows);
+        TableDto result = new TableDto(selectedColumns, resultRows);
+        result.setRowAddresses(addresses);
+        return result;
         
     } catch (Exception e) {
         return TableDto.forError("Error executing SELECT: " + e.getMessage());
@@ -484,6 +528,7 @@ public class QueryEngineImpl implements QueryEngine {
                     }
                     
                     if (index != null) {
+                        traceAccess(table, index);
 
                         Comparable searchValue = (Comparable) valueObj;
                         if (index.isUnique()) {
@@ -512,6 +557,7 @@ public class QueryEngineImpl implements QueryEngine {
                 }
             }
             // Fallback to full table scan if no index can be used
+            traceAccess(table, null);
             List<Record> records = new ArrayList<>();
             for (Record record : table) {
                 records.add(record);

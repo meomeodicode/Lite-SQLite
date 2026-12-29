@@ -12,6 +12,8 @@ public class TableDto {
     private List<List<String>> rowValues;
     private String errorMessage;
     private int updateCount = -1; 
+    /** Where each row of {@link #rowValues} is stored, in the same order; null when the rows are not table rows. */
+    private List<RowAddress> rowAddresses;
 
     public TableDto(List<String> columnNames, List<List<String>> rowValues) {
         this.columnNames = columnNames;

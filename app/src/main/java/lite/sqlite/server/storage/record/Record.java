@@ -2,11 +2,30 @@ package lite.sqlite.server.storage.record;
 
 import java.util.Arrays;
 
+import lite.sqlite.server.storage.Block;
+
 public class Record {
     private final Object[] values;
+    /** Where the record was read from; null for a record that did not come from a page. Not part of equality. */
+    private final Block block;
+    private final int slot;
     
     public Record(Object[] values) {
+        this(values, null, -1);
+    }
+
+    public Record(Object[] values, Block block, int slot) {
         this.values = Arrays.copyOf(values, values.length);
+        this.block = block;
+        this.slot = slot;
+    }
+
+    public Block getBlock() {
+        return block;
+    }
+
+    public int getSlot() {
+        return slot;
     }
     
     public Object getValue(int fieldIndex) {
