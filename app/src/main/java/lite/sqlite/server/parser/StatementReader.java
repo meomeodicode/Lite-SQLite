@@ -163,9 +163,8 @@ final class StatementReader {
             if (column == null) {
                 throw unsupported(reference);
             }
-            columns.add(unquote(column));
-            // Only UPDATE has decoded a doubled quote so far; the other paths keep the text as typed.
-            values.add(value.getVal() instanceof String text ? new DBConstant(text.replace("''", "'")) : value);
+            columns.add(column);
+            values.add(value);
         } while (set.optional(","));
         set.end();
         return new UpdateData(columns, values, predicate, table);
@@ -205,10 +204,14 @@ final class StatementReader {
             IdentifierContext name = column.take(IdentifierContext.class);
             Node definition = new Node(column.take(FieldDefinitionContext.class));
             column.end();
-            if (!name.getText().matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            String columnName = unquote(name.getText());
+            if (!columnName.matches("[A-Za-z_][A-Za-z0-9_]*")) {
                 throw new IllegalArgumentException("Unsupported column name: " + text(name));
             }
-            schema.addField(name.getText(), type(definition.take(DataTypeContext.class)));
+            if (schema.getFieldNames().stream().anyMatch(columnName::equalsIgnoreCase)) {
+                throw new IllegalArgumentException("Duplicate column: " + columnName);
+            }
+            schema.addField(columnName, type(definition.take(DataTypeContext.class)));
             definition.end();
         } while (elements.optional(","));
         elements.end();
@@ -262,7 +265,7 @@ final class StatementReader {
         if (name == null || column == null) {
             throw unsupported(name == null ? indexName : key);
         }
-        return new CreateIndexData(unquote(name.getText()), unquote(table), unquote(column.getText()), kind != null);
+        return new CreateIndexData(unquote(name.getText()), table, unquote(column.getText()), kind != null);
     }
 
     /** The one table of a FROM or UPDATE: no join, list, alias, hint or parentheses. */
@@ -281,7 +284,7 @@ final class StatementReader {
         if (name == null) {
             throw new IllegalArgumentException("Unsupported qualified table name: " + text(tableName));
         }
-        return name.getText();
+        return unquote(name.getText());
     }
 
     /** An empty predicate (every row) only when there is no WHERE clause at all. */
@@ -335,8 +338,36 @@ final class StatementReader {
         if (string == null || !string.getText().startsWith("'")) {
             return null;
         }
-        String quoted = string.getText();
-        return new DBConstant(quoted.substring(1, quoted.length() - 1));
+        return new DBConstant(decode(string.getText()));
+    }
+
+    /**
+     * The string that a single-quoted literal stands for, by MySQL's rules. This is the only place
+     * that reads quotes and backslashes; the lexer has already matched them up.
+     */
+    private static String decode(String literal) {
+        StringBuilder decoded = new StringBuilder(literal.length());
+        int closingQuote = literal.length() - 1;
+        for (int i = 1; i < closingQuote; i++) {
+            char c = literal.charAt(i);
+            if (c == '\'') {
+                i++; // the second quote of a doubled quote
+            } else if (c == '\\') {
+                c = literal.charAt(++i);
+                switch (c) {
+                    case '0' -> c = '\0';
+                    case 'b' -> c = '\b';
+                    case 'n' -> c = '\n';
+                    case 'r' -> c = '\r';
+                    case 't' -> c = '\t';
+                    case 'Z' -> c = 0x1a;
+                    case '%', '_' -> decoded.append('\\'); // MySQL keeps it, for LIKE
+                    default -> { }
+                }
+            }
+            decoded.append(c);
+        }
+        return decoded.toString();
     }
 
     private static int integer(String number) {
@@ -365,9 +396,10 @@ final class StatementReader {
     /** An unqualified column name; null otherwise. */
     private static String column(ColumnRefContext reference) {
         IdentifierContext identifier = only(reference, IdentifierContext.class);
-        return identifier == null ? null : identifier.getText();
+        return identifier == null ? null : unquote(identifier.getText());
     }
 
+    /** The name without its backticks. Every identifier goes through here. */
     private static String unquote(String identifier) {
         boolean quoted = identifier.length() >= 2 && identifier.startsWith("`") && identifier.endsWith("`");
         return quoted ? identifier.substring(1, identifier.length() - 1) : identifier;

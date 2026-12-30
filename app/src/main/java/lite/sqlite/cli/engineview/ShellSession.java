@@ -192,7 +192,7 @@ final class ShellSession {
                         : known.isEmpty() ? " There are no tables yet." : " Type .tables for the list.");
             }
         }
-        if (error.contains("Index -1 out of bounds")) { // the engine's answer to an unknown column in a SELECT
+        if (error.contains("Column '") && error.contains("does not exist in table")) {
             return "That table has no such column. Type .tables to see its columns.";
         }
         return error.replaceFirst("^ERROR: ", "");

@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,7 +54,6 @@ import lite.sqlite.server.storage.buffer.BufferPool;
 import lite.sqlite.server.storage.index.TableIndex;
 import lite.sqlite.server.storage.table.RecordId;
 import lite.sqlite.server.storage.table.Table;
-import lite.sqlite.server.storage.record.DataType;
 import lite.sqlite.server.storage.record.Record;
 import lite.sqlite.server.storage.record.Schema;
 import lite.sqlite.server.storage.record.SlottedRecordPage;
@@ -206,7 +206,11 @@ public class QueryEngineImpl implements QueryEngine {
             Table table = tables.get(def.name());
             for (IndexDef idx : def.indexes()) {
                 try {
-                    TableIndex<?> built = table.buildIndex(idx.name(), idx.columnName(), idx.unique(), idx.maxDegree());
+                    // An older catalog may spell the column as CREATE INDEX was typed; lookups use the schema's.
+                    Schema schema = table.getSchema();
+                    int column = schema.getColumnIndex(idx.columnName());
+                    String columnName = column < 0 ? idx.columnName() : schema.getColumn(column).getName();
+                    TableIndex<?> built = table.buildIndex(idx.name(), columnName, idx.unique(), idx.maxDegree());
                     table.addIndex(built);
                 } catch (IOException | RuntimeException e) {
                     throw new IllegalStateException("Cannot rebuild index '" + idx.name() + "' on table '"
@@ -420,12 +424,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
         
         Table table = tables.get(tableName);
-        
-        Schema schema = table.getSchema();
-        int columnIndex = schema.getColumnIndex(columnName);
-        if (columnIndex == -1) {
-            return TableDto.forError("Column '" + columnName + "' does not exist in table '" + tableName + "'");
-        }
+        columnName = table.getSchema().getColumn(columnIndex(table, columnName)).getName();
         
         try {
             // build, commit (save), then publish.
@@ -456,28 +455,34 @@ public class QueryEngineImpl implements QueryEngine {
 
         Table table = tables.get(tableName);
         Schema selectedSchema = table.getSchema();
-        List<String> selectedColumns = queryData.getFields();
+        List<String> selectedColumns = new ArrayList<>();
+        List<Integer> columnIndexes = new ArrayList<>();
 
         if (Boolean.TRUE.equals(queryData.getSelectAll())) {
-            selectedColumns = selectedSchema.getColumnNames();
+            for (String columnName : selectedSchema.getColumnNames()) {
+                columnIndexes.add(selectedColumns.size());
+                selectedColumns.add(columnName);
+            }
+        } else {
+            for (String columnName : queryData.getFields()) {
+                int columnIdx = columnIndex(table, columnName);
+                columnIndexes.add(columnIdx);
+                selectedColumns.add(selectedSchema.getColumn(columnIdx).getName());
+            }
         }
 
         if  (selectedColumns.isEmpty()) {
             return TableDto.forError("Table" + tableName + "has no fields");
         }
 
+        DBPredicate predicate = resolve(table, queryData.getPredicate());
+
         try {
             //search candidates index
-            List<Record> candidateRecords = getCandidateRecords(table, queryData.getPredicate());
+            List<Record> candidateRecords = getCandidateRecords(table, predicate);
 
             //filter the candidates 
-            List<Record> filteredRows = (candidateRecords.isEmpty())?candidateRecords:applyWhereFilter(selectedSchema, candidateRecords, queryData.getPredicate());
-            List<Integer> columnIndexes = new ArrayList<>();
-        
-            for (String columnName: selectedColumns) {
-                int columnIdx = selectedSchema.getColumnIndex(columnName);
-                columnIndexes.add(columnIdx);
-            }
+            List<Record> filteredRows = (candidateRecords.isEmpty())?candidateRecords:applyWhereFilter(selectedSchema, candidateRecords, predicate);
 
             List<List<String>> resultRows = new ArrayList<>();
             List<RowAddress> addresses = new ArrayList<>();
@@ -759,26 +764,11 @@ public class QueryEngineImpl implements QueryEngine {
         }
         
         Table table = tables.get(tableName);
-        Schema schema = table.getSchema();
-        List<String> schemaFields = schema.getColumnNames();
-        List<String> insertFields = insertData.getFields();
-        List<DBConstant> insertValues = insertData.getValues();
+        Map<Integer, Object> assignments = assignments(table, insertData.getFields(), insertData.getValues());
         
         try {
-            Object[] recordData = new Object[schemaFields.size()];
-            
-            for (int i = 0; i < insertFields.size(); i++) {
-                String fieldName = insertFields.get(i);
-                int schemaIndex = schemaFields.indexOf(fieldName);
-                
-                if (schemaIndex == -1) {
-                    return TableDto.forError("Column '" + fieldName + "' does not exist");
-                }
-                
-                DBConstant value = insertValues.get(i);
-                Object convertedValue = convertValueToSchemaType(value, schema.getColumn(schemaIndex).getType());
-                recordData[schemaIndex] = convertedValue;
-            }
+            Object[] recordData = new Object[table.getSchema().getColumnCount()];
+            assignments.forEach((column, value) -> recordData[column] = value);
             
             Record record = new Record(recordData);
 
@@ -824,17 +814,10 @@ public class QueryEngineImpl implements QueryEngine {
 
         Table table = tables.get(tableName);
         Schema schema = table.getSchema();
-        List<Integer> columnIndexes = new ArrayList<>();
+        Map<Integer, Object> assignments = assignments(table, fields, values);
+        DBPredicate predicate = resolve(table, updateData.getPredicate());
 
         try {
-            for (String field : fields) {
-                int columnIndex = schema.getColumnIndex(field);
-                if (columnIndex == -1) {
-                    return TableDto.forError("Column '" + field + "' does not exist");
-                }
-                columnIndexes.add(columnIndex);
-            }
-
             int affectedRows = 0;
             String filename = table.getTableName() + ".tbl";
             int blockCount = fileManager.getBlockCount(filename);
@@ -853,16 +836,12 @@ public class QueryEngineImpl implements QueryEngine {
                             Object[] currentValues = recordWithSlot.getRecord();
                             Record currentRecord = new Record(currentValues);
 
-                            if (!matchesPredicate(schema, currentRecord, updateData.getPredicate())) {
+                            if (!matchesPredicate(schema, currentRecord, predicate)) {
                                 continue;
                             }
 
                             Object[] updatedValues = Arrays.copyOf(currentValues, currentValues.length);
-                            for (int i = 0; i < columnIndexes.size(); i++) {
-                                int columnIndex = columnIndexes.get(i);
-                                DataType targetType = schema.getColumn(columnIndex).getType();
-                                updatedValues[columnIndex] = convertValueToSchemaType(values.get(i), targetType);
-                            }
+                            assignments.forEach((column, value) -> updatedValues[column] = value);
 
                             if (!recordPage.update(recordWithSlot.getSlot(), updatedValues)) {
                                 abort(statement, table);
@@ -908,7 +887,7 @@ public class QueryEngineImpl implements QueryEngine {
         Schema schema = table.getSchema();
         DBPredicate predicate = null;
         if (deleteData.getPredicate() != null && !deleteData.getPredicate().isEmpty()) {
-            predicate = deleteData.getPredicate().get(0);
+            predicate = resolve(table, deleteData.getPredicate().get(0));
         }
 
         try {
@@ -956,62 +935,59 @@ public class QueryEngineImpl implements QueryEngine {
     }
 
     /**
-     * Converts a parsed constant into the expected storage type defined by schema.
-     *
-     * @param constant parsed constant value
-     * @param targetType target schema type
-     * @return converted Java value compatible with the target type
+     * The position of the column that SQL calls {@code name}: the exact name first, else the only
+     * one that matches without regard to case.
      */
-    private Object convertValueToSchemaType(DBConstant constant, DataType targetType) {
-        if (constant == null) {
-            return null;
+    private static int columnIndex(Table table, String name) {
+        List<String> columns = table.getSchema().getColumnNames();
+        int exact = columns.indexOf(name);
+        if (exact >= 0) {
+            return exact;
         }
-
-        Object rawValue = constant.asJavaVal();
-        if (rawValue == null) {
-            return null;
+        List<String> matches = columns.stream().filter(name::equalsIgnoreCase).toList();
+        if (matches.size() != 1) {
+            throw new IllegalArgumentException(
+                    "Column '" + name + "' does not exist in table '" + table.getTableName() + "'");
         }
-
-        switch (targetType) {
-            case INTEGER:
-                return convertToInteger(rawValue);
-            
-            case VARCHAR:
-                return normalizeSqlLiteralString(rawValue.toString());
-            
-            default:
-                throw new IllegalArgumentException("Unsupported target type: " + targetType);
-        }
+        return columns.indexOf(matches.get(0));
     }
 
-    private Integer convertToInteger(Object rawValue) {
-        if (rawValue instanceof Integer) {
-            return (Integer) rawValue;
+    /** The value to store in or compare with {@code column}. A literal of the other type is an error. */
+    private static Object typedValue(DBConstant literal, Column column) {
+        Object value = literal.getVal();
+        boolean matches = switch (column.getType()) {
+            case INTEGER -> value instanceof Integer;
+            case VARCHAR -> value instanceof String;
+        };
+        if (!matches) {
+            throw new IllegalArgumentException("Column '" + column.getName() + "' is " + column.getType()
+                    + " and cannot take " + literal);
         }
-
-        if (rawValue instanceof Number) {
-            return ((Number) rawValue).intValue();
-        }
-
-        String normalized = normalizeSqlLiteralString(rawValue.toString());
-        if (normalized.isEmpty()) {
-            throw new IllegalArgumentException("Invalid integer value: empty input");
-        }
-
-        try {
-            return Integer.parseInt(normalized);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("Invalid integer value: " + rawValue);
-        }
+        return value;
     }
 
-    private String normalizeSqlLiteralString(String value) {
-        String trimmed = value == null ? "" : value.trim();
-        if (trimmed.length() >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-            String inner = trimmed.substring(1, trimmed.length() - 1);
-            return inner.replace("''", "'");
+    /** The new values by column position, with every name and type checked. */
+    private static Map<Integer, Object> assignments(Table table, List<String> fields, List<DBConstant> values) {
+        Map<Integer, Object> assignments = new LinkedHashMap<>();
+        for (int i = 0; i < fields.size(); i++) {
+            int index = columnIndex(table, fields.get(i));
+            Column column = table.getSchema().getColumn(index);
+            if (assignments.put(index, typedValue(values.get(i), column)) != null) {
+                throw new IllegalArgumentException("Duplicate column: " + column.getName());
+            }
         }
-        return trimmed;
+        return assignments;
+    }
+
+    /** The WHERE clause with each column spelled as in the schema, after checking name and type. */
+    private static DBPredicate resolve(Table table, DBPredicate predicate) {
+        DBPredicate resolved = new DBPredicate();
+        for (DBTerm term : predicate.getTerms()) {
+            Column column = table.getSchema().getColumn(columnIndex(table, term.getLhsField()));
+            typedValue(term.getRhsConstant(), column);
+            resolved.add(new DBTerm(column.getName(), term.getOperator(), term.getRhsConstant()));
+        }
+        return resolved;
     }
 
     @Override

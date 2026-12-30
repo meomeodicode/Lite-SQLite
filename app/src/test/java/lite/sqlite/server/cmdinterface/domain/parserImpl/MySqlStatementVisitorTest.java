@@ -110,6 +110,14 @@ class MySqlStatementVisitorTest {
     }
 
     @Test
+    @DisplayName("a backticked column in CREATE TABLE is that column")
+    void backtickedColumn() {
+        CreateTableData table = (CreateTableData) parse("CREATE TABLE c (id INT, `quoted` INT)");
+        assertEquals(List.of("id", "quoted"), table.getSchemaPresentation().getFieldNames());
+        assertThrows(RuntimeException.class, () -> parse("CREATE TABLE c (`two words` INT)"));
+    }
+
+    @Test
     @DisplayName("a SELECT asked for as an update is a QueryData, and a DELETE is not handed out as a query")
     void wrongEntryPoint() {
         assertTrue(parse("SELECT * FROM t") instanceof QueryData);
@@ -193,7 +201,7 @@ class MySqlStatementVisitorTest {
             "CREATE TABLE c (id INT DEFAULT 1)", "CREATE TABLE c (id INT UNSIGNED)", "CREATE TABLE c (id INT(11))",
             "CREATE TABLE c (age SMALLINT)", "CREATE TABLE c (nm NVARCHAR(10))", "CREATE TABLE c (loc POINT)",
             "CREATE TABLE c (nm VARCHAR)", "CREATE TABLE c (nm VARCHAR(10) CHARACTER SET utf8)",
-            "CREATE TABLE c (id INT, bad$name INT)", "CREATE TABLE c (id INT, `quoted` INT)", "CREATE TABLE c ()",
+            "CREATE TABLE c (id INT, bad$name INT)", "CREATE TABLE c ()",
             // CREATE INDEX (B14 comes for free)
             "CREATE INDEX i ON t (id, name)", "CREATE INDEX i ON t (id DESC)", "CREATE INDEX i ON t (name(3))",
             "CREATE INDEX i ON t ((id + 1))", "CREATE INDEX i USING BTREE ON t (id)",

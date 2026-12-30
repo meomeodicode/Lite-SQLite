@@ -32,7 +32,13 @@ public class Schema {
         return null;
     }
     
+    /** The column with exactly this name, else the first one that differs only by case; -1 if none. */
     public int getColumnIndex(String name) {
+        // A table created before names were checked may hold both "id" and "ID".
+        int exact = getColumnNames().indexOf(name);
+        if (exact >= 0) {
+            return exact;
+        }
         for (int i = 0; i < columns.size(); i++) {
             if (columns.get(i).getName().equalsIgnoreCase(name)) {
                 return i;
