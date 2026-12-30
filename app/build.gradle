@@ -21,6 +21,7 @@ dependencies {
     implementation 'org.apache.shardingsphere:shardingsphere-sql-parser-mysql:5.2.1'
     implementation 'org.apache.kafka:kafka-clients:3.8.1'
     implementation 'org.slf4j:slf4j-simple:2.0.13'
+    implementation 'org.jline:jline:3.27.1'
 
     compileOnly 'org.projectlombok:lombok:1.18.30'
     annotationProcessor 'org.projectlombok:lombok:1.18.30'
