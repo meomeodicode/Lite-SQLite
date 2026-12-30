@@ -264,25 +264,19 @@ public class Table implements Iterable<Record> {
                 throw new RuntimeException("No space available in the table");
             }
             
-            int recordCount = recordPage.getRecordCount();
-            int slot = recordCount - 1;
+            // An insert always takes the last slot, also when it compacts the page first.
+            int slot = recordPage.getRecordCount() - 1;
             
             RecordId rid = new RecordId(block, slot);
             
-            // Update all indexes AFTER successful insert
-            if (!indexes.isEmpty()) {
-                for (TableIndex<?> index : indexes) {
-                    String colName = index.getColumnName();
-                    int colIndex = schema.getColumnIndex(colName);
-                    Object value = record.getValues()[colIndex];
-                    
-                    if (value instanceof Comparable) {
-                        try {
-                            updateIndexTyped(index, (Comparable) value, rid);
-                        } catch (Exception e) {
-                            System.err.println("Warning: Failed to update index: " + e.getMessage());
-                        }
-                    }
+            // Update all indexes AFTER successful insert. A failure here must reach the caller, which
+            // aborts the statement: a row without its index entry would be invisible to lookups.
+            for (TableIndex<?> index : indexes) {
+                int colIndex = schema.getColumnIndex(index.getColumnName());
+                Object value = record.getValues()[colIndex];
+                
+                if (value instanceof Comparable) {
+                    updateIndexTyped(index, (Comparable) value, rid);
                 }
             }
             

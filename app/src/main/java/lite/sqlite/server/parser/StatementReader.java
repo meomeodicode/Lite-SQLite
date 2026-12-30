@@ -187,7 +187,12 @@ final class StatementReader {
         Node statement = new Node(createTable);
         statement.take("CREATE");
         statement.take("TABLE");
-        String table = table(statement.take(TableNameContext.class));
+        TableNameContext tableName = statement.take(TableNameContext.class);
+        String table = table(tableName);
+        // The name becomes a file name, so nothing else may get through, also not in backticks.
+        if (!isPlainName(table)) {
+            throw new IllegalArgumentException("Unsupported table name: " + text(tableName));
+        }
         Node clause = new Node(statement.take(CreateDefinitionClauseContext.class));
         statement.end();
 
@@ -205,7 +210,7 @@ final class StatementReader {
             Node definition = new Node(column.take(FieldDefinitionContext.class));
             column.end();
             String columnName = unquote(name.getText());
-            if (!columnName.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            if (!isPlainName(columnName)) {
                 throw new IllegalArgumentException("Unsupported column name: " + text(name));
             }
             if (schema.getFieldNames().stream().anyMatch(columnName::equalsIgnoreCase)) {
@@ -232,12 +237,21 @@ final class StatementReader {
             String digits = length.take(TerminalNode.class).getText();
             length.take(")");
             length.end();
-            name = "VARCHAR(" + integer(digits) + ")";
+            int n = integer(digits);
+            // A row stores a string's length in one byte.
+            if (n < 1 || n > 255) {
+                throw new IllegalArgumentException("Unsupported column type: VARCHAR(" + n + ") (n from 1 to 255)");
+            }
+            name = "VARCHAR(" + n + ")";
         } else {
             throw new IllegalArgumentException("Unsupported column type: " + text(dataType));
         }
         type.end();
         return name;
+    }
+
+    private static boolean isPlainName(String name) {
+        return name.matches("[A-Za-z_][A-Za-z0-9_]*");
     }
 
     private CreateIndexData createIndex(CreateIndexContext createIndex) {

@@ -5,6 +5,7 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -90,6 +91,9 @@ public class QueryEngineImpl implements QueryEngine {
 
     /** B+tree max degree for new indexes; stored per index in the catalog, so changing it never affects old ones. */
     static final int DEFAULT_MAX_DEGREE = 100;
+
+    /** The longest string a row can hold: its length is stored in one byte. */
+    private static final int MAX_STRING_BYTES = 255;
 
     /**
      * Creates a query engine backed by a local database directory and a fixed-size buffer pool.
@@ -663,9 +667,12 @@ public class QueryEngineImpl implements QueryEngine {
     private TableDto executeCreateTable(CreateTableData createData) {
         String tableName = createData.getTableName();
 
-        // The catalog (loaded into the map) is the only answer to "does it exist" (D-007).
-        if (tables.containsKey(tableName)) {
-            return TableDto.forError("Table '" + tableName + "' already exists");
+        // The catalog (loaded into the map) is the only answer to "does it exist" (D-007). Without regard
+        // to case, and before any file is looked at: on Windows Users.tbl and users.tbl are one file.
+        for (String existing : tables.keySet()) {
+            if (existing.equalsIgnoreCase(tableName)) {
+                return TableDto.forError("Table '" + existing + "' already exists");
+            }
         }
 
         try {
@@ -765,6 +772,17 @@ public class QueryEngineImpl implements QueryEngine {
         
         Table table = tables.get(tableName);
         Map<Integer, Object> assignments = assignments(table, insertData.getFields(), insertData.getValues());
+
+        // There is no NULL, so a column that gets no value cannot be stored.
+        List<String> missing = new ArrayList<>();
+        for (int column = 0; column < table.getSchema().getColumnCount(); column++) {
+            if (!assignments.containsKey(column)) {
+                missing.add(table.getSchema().getColumn(column).getName());
+            }
+        }
+        if (!missing.isEmpty()) {
+            return TableDto.forError("INSERT must give every column a value; missing: " + String.join(", ", missing));
+        }
         
         try {
             Object[] recordData = new Object[table.getSchema().getColumnCount()];
@@ -966,13 +984,38 @@ public class QueryEngineImpl implements QueryEngine {
         return value;
     }
 
-    /** The new values by column position, with every name and type checked. */
+    /**
+     * A string must be valid Unicode and fit its column: n characters (code points), and the 255 UTF-8 bytes a row can hold,
+     * beyond which the page would cut it. Only for values being assigned; a stored one is left as it is.
+     */
+    private static void checkStorable(String value, Column column) {
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) { // half a surrogate pair would become '?'
+            throw new IllegalArgumentException("String for column '" + column.getName() + "' is not valid Unicode");
+        }
+        if (value.codePointCount(0, value.length()) > column.getMaxLength()) {
+            throw tooLong(column, column.getMaxLength() + " characters");
+        }
+        if (value.getBytes(StandardCharsets.UTF_8).length > MAX_STRING_BYTES) {
+            throw tooLong(column, MAX_STRING_BYTES + " bytes in UTF-8");
+        }
+    }
+
+    private static IllegalArgumentException tooLong(Column column, String limit) {
+        return new IllegalArgumentException(
+                "String too long for column '" + column.getName() + "' (limit: " + limit + ")");
+    }
+
+    /** The new values by column position, with every name, type and length checked. */
     private static Map<Integer, Object> assignments(Table table, List<String> fields, List<DBConstant> values) {
         Map<Integer, Object> assignments = new LinkedHashMap<>();
         for (int i = 0; i < fields.size(); i++) {
             int index = columnIndex(table, fields.get(i));
             Column column = table.getSchema().getColumn(index);
-            if (assignments.put(index, typedValue(values.get(i), column)) != null) {
+            Object value = typedValue(values.get(i), column);
+            if (value instanceof String string) {
+                checkStorable(string, column);
+            }
+            if (assignments.put(index, value) != null) {
                 throw new IllegalArgumentException("Duplicate column: " + column.getName());
             }
         }

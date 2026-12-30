@@ -147,15 +147,15 @@ class EngineViewTest {
                 engine.startTracing();
             }
             StringBuilder results = new StringBuilder();
-            engine.doUpdate("CREATE TABLE t (id INTEGER, v VARCHAR(500))");
+            assertNull(engine.doUpdate("CREATE TABLE t (id INTEGER, v VARCHAR(255))").getErrorMessage());
             Random random = new Random(seed);
             for (int i = 0; i < 150; i++) {
                 int id = random.nextInt(60);
                 TableDto result = switch (random.nextInt(5)) {
                     case 0 -> engine.doUpdate("DELETE FROM t WHERE id = " + id);
-                    case 1 -> engine.doUpdate("UPDATE t SET v = '" + "u".repeat(random.nextInt(400)) + "' WHERE id = " + id);
+                    case 1 -> engine.doUpdate("UPDATE t SET v = '" + "u".repeat(random.nextInt(256)) + "' WHERE id = " + id);
                     case 2 -> engine.doQuery("SELECT * FROM t WHERE id = " + id);
-                    default -> engine.doUpdate("INSERT INTO t (id, v) VALUES (" + id + ", '" + "x".repeat(random.nextInt(400)) + "')");
+                    default -> engine.doUpdate("INSERT INTO t (id, v) VALUES (" + id + ", '" + "x".repeat(random.nextInt(256)) + "')");
                 };
                 results.append(result.getRows()).append(result.getErrorMessage()).append('\n');
                 if (trace) {
