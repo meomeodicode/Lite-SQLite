@@ -40,6 +40,9 @@ public sealed interface WalRecord permits WalRecord.PageChange, WalRecord.Commit
     record PageChange(Type type, long statementId, String file, int block, int slot, byte[] bytes)
             implements WalRecord {
 
+        /** Shared by every DELETE: a log read into memory can hold millions of them (B27). */
+        private static final byte[] NO_BYTES = new byte[0];
+
         public PageChange {
             Objects.requireNonNull(type, "type");
             if (type == Type.COMMIT) {
@@ -55,7 +58,7 @@ public sealed interface WalRecord permits WalRecord.PageChange, WalRecord.Commit
                 if (bytes != null && bytes.length != 0) {
                     throw new IllegalArgumentException("DELETE carries no bytes");
                 }
-                bytes = new byte[0];
+                bytes = NO_BYTES;
             } else if (bytes == null) {
                 throw new IllegalArgumentException(type + " needs the row bytes");
             }

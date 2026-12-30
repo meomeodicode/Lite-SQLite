@@ -65,6 +65,10 @@ import lite.sqlite.server.wal.WalEntry;
 import lite.sqlite.server.wal.WalWriter;
 
 
+/**
+ * The engine behind both shells. One lock for the whole engine (D-002): statements from several threads
+ * run one at a time. After {@link #close} every call fails.
+ */
 public class QueryEngineImpl implements QueryEngine {
     
     private final Map<String,Table> tables = new ConcurrentHashMap<>();
@@ -82,12 +86,17 @@ public class QueryEngineImpl implements QueryEngine {
     /** Held from before the first file is opened until close, so only one engine uses the directory (B09). */
     private final Closeable lock;
 
+    /** Set by the first {@link #close}, also one that then fails. */
+    private boolean closed;
+
     /** What the last statement did; null (the default) until {@link #startTracing}. */
     private EngineTrace trace;
     /** The log's newest records from before this open, so a trace can show them. */
     private List<WalEntry> logBeforeOpen = List.of();
 
     static final String LOCK_FILE_NAME = "db.lock";
+
+    private static final String CLOSED = "the database is closed";
 
     /** B+tree max degree for new indexes; stored per index in the catalog, so changing it never affects old ones. */
     static final int DEFAULT_MAX_DEGREE = 100;
@@ -173,15 +182,18 @@ public class QueryEngineImpl implements QueryEngine {
     }
 
     /**
-     * Ends a failed write statement (D-024): restores the pages it changed and rebuilds the table's
-     * indexes from the restored heap. A failure here is reported with the statement's own error, so
-     * it is printed rather than thrown.
+     * Ends a failed write statement (D-024): restores the pages it changed and, if it changed any,
+     * rebuilds the table's indexes from the restored heap. A rebuild that fails leaves the indexes
+     * stale. That failure, an Error too, is printed and not thrown: it must not hide the statement's own.
      */
     private void abort(StatementContext statement, Table table) {
         statement.abort();
+        if (!statement.changedPages()) {
+            return;
+        }
         try {
             table.abortCleanup();
-        } catch (IOException | RuntimeException e) {
+        } catch (Throwable e) {
             System.err.println("Index rebuild after abort failed for " + table.getTableName() + ": " + e.getMessage());
         }
     }
@@ -277,18 +289,26 @@ public class QueryEngineImpl implements QueryEngine {
     }
 
     /** Starts recording what each statement does, for {@link #snapshot}. Off by default: only a display needs it. */
-    public void startTracing() {
+    public synchronized void startTracing() {
+        requireOpen();
         trace = new EngineTrace(logBeforeOpen);
         bufferPool.setPinListener(trace::pinned);
         wal.setAppendListener(trace::logged);
     }
 
     /** The engine now and the last statement's trace. Reads no page. */
-    public EngineSnapshot snapshot() {
+    public synchronized EngineSnapshot snapshot() {
+        requireOpen();
         if (trace == null) {
             throw new IllegalStateException("call startTracing() first");
         }
         return trace.snapshot(bufferPool, tables.values());
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new IllegalStateException(CLOSED);
+        }
     }
 
     private void beginTrace() {
@@ -308,6 +328,11 @@ public class QueryEngineImpl implements QueryEngine {
         wal.setSizeLimit(bytes);
     }
 
+    /** Test seam: the log, so a test can fail an append. */
+    WalWriter walForTest() {
+        return wal;
+    }
+
     /** Test seam: the live Table object, so E2E tests can see index state the SQL surface hides. */
     Table tableForTest(String tableName) {
         return tables.get(tableName);
@@ -324,7 +349,10 @@ public class QueryEngineImpl implements QueryEngine {
      * @return query result table or an error table
      */
     @Override
-    public TableDto doQuery(String sql) {
+    public synchronized TableDto doQuery(String sql) {
+        if (closed) {
+            return TableDto.forError(CLOSED);
+        }
         beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
@@ -347,7 +375,10 @@ public class QueryEngineImpl implements QueryEngine {
      * @return update result table or an error table
      */
     @Override
-    public TableDto doUpdate(String sql) {
+    public synchronized TableDto doUpdate(String sql) {
+        if (closed) {
+            return TableDto.forError(CLOSED);
+        }
         beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
@@ -376,7 +407,10 @@ public class QueryEngineImpl implements QueryEngine {
      * @return index creation result table or an error table
      */
     @Override
-    public TableDto doCreateIndex(String sql) {
+    public synchronized TableDto doCreateIndex(String sql) {
+        if (closed) {
+            return TableDto.forError(CLOSED);
+        }
         beginTrace();
         try {
             Parser parser = new ParserImpl(sql);
@@ -392,7 +426,8 @@ public class QueryEngineImpl implements QueryEngine {
         }
     }
 
-    public void emitUpdateEvents(MutationEvent mutationEvent) {
+    public synchronized void emitUpdateEvents(MutationEvent mutationEvent) {
+        requireOpen();
         if (mutationEvent == null) {
             throw new IllegalArgumentException("mutationEvent must not be null");
         }
@@ -428,6 +463,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
         
         Table table = tables.get(tableName);
+        table.rebuildStaleIndexes();
         columnName = table.getSchema().getColumn(columnIndex(table, columnName)).getName();
         
         try {
@@ -458,6 +494,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
 
         Table table = tables.get(tableName);
+        table.rebuildStaleIndexes();
         Schema selectedSchema = table.getSchema();
         List<String> selectedColumns = new ArrayList<>();
         List<Integer> columnIndexes = new ArrayList<>();
@@ -771,6 +808,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
         
         Table table = tables.get(tableName);
+        table.rebuildStaleIndexes();
         Map<Integer, Object> assignments = assignments(table, insertData.getFields(), insertData.getValues());
 
         // There is no NULL, so a column that gets no value cannot be stored.
@@ -794,7 +832,7 @@ public class QueryEngineImpl implements QueryEngine {
             try {
                 table.insertRecord(record, statement);
                 statement.commit(); // the commit point: COMMIT record forced (FR-002)
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 abort(statement, table);
                 throw e;
             }
@@ -831,6 +869,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
 
         Table table = tables.get(tableName);
+        table.rebuildStaleIndexes();
         Schema schema = table.getSchema();
         Map<Integer, Object> assignments = assignments(table, fields, values);
         DBPredicate predicate = resolve(table, updateData.getPredicate());
@@ -875,9 +914,11 @@ public class QueryEngineImpl implements QueryEngine {
                 }
 
                 // Before the commit: a unique index the new values break fails the statement (D-010 gap closed by D-020).
-                table.rebuildIndexes();
+                if (statement.changedPages()) {
+                    table.rebuildIndexes();
+                }
                 statement.commit();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 abort(statement, table);
                 throw e;
             }
@@ -902,6 +943,7 @@ public class QueryEngineImpl implements QueryEngine {
         }
 
         Table table = tables.get(tableName);
+        table.rebuildStaleIndexes();
         Schema schema = table.getSchema();
         DBPredicate predicate = null;
         if (deleteData.getPredicate() != null && !deleteData.getPredicate().isEmpty()) {
@@ -938,9 +980,11 @@ public class QueryEngineImpl implements QueryEngine {
                     }
                 }
 
-                table.rebuildIndexes();
+                if (statement.changedPages()) {
+                    table.rebuildIndexes();
+                }
                 statement.commit();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 abort(statement, table);
                 throw e;
             }
@@ -1033,13 +1077,30 @@ public class QueryEngineImpl implements QueryEngine {
         return resolved;
     }
 
+    /** Writes the changed pages, releases the files and the lock, then closes the event emitter. Once only. */
     @Override
-    public void close() {
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true; // before the flush: an engine whose flush failed is finished all the same
         // Closed in reverse order, also when the flush fails: the lock goes last, once no file is open.
         try (Closeable heldLock = lock; Closeable log = wal; Closeable tableFiles = fileManager::close) {
             bufferPool.flushAll();
         } catch (IOException e) {
             throw new RuntimeException("Failed to close query engine resources", e);
+        } finally {
+            closeEmitter(); // after the lock: a slow broker must not keep the database locked
+        }
+    }
+
+    private void closeEmitter() {
+        if (eventEmitter instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            } catch (Exception e) {
+                System.err.println("WARNING: could not close the event emitter: " + e);
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ import lite.sqlite.server.queryengine.EngineSnapshot;
 import lite.sqlite.server.queryengine.EngineSnapshot.Access;
 import lite.sqlite.server.queryengine.EngineSnapshot.TableInfo;
 import lite.sqlite.server.queryengine.QueryEngineImpl;
+import lite.sqlite.server.wal.CommitOutcomeUnknownException;
 
 /** Runs what the user typed and keeps the results. Knows nothing about the terminal. */
 final class ShellSession {
@@ -134,7 +135,9 @@ final class ShellSession {
         }
         snapshot = engine.snapshot();
         if (result.getErrorMessage() != null) {
-            how = "The statement failed and changed nothing.";
+            how = result.getErrorMessage().contains(CommitOutcomeUnknownException.SUMMARY)
+                    ? "The outcome is unknown. Reopen the database and check before retrying."
+                    : "The statement failed and changed nothing.";
             return Entry.message(shown, explain(SqlInput.code(sql), result.getErrorMessage()), Tone.BAD);
         }
         return verb.equals("select") ? selected(sql, result) : changed(sql, verb, result);

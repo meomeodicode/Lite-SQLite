@@ -2,6 +2,7 @@ package lite.sqlite.server.wal;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.function.UnaryOperator;
 import java.util.zip.CRC32C;
 
 import lite.sqlite.server.storage.Page;
@@ -86,6 +87,11 @@ public final class WalCodec {
      * the wrong change.
      */
     public static Decoded decode(byte[] log, int offset) {
+        return decode(log, offset, UnaryOperator.identity());
+    }
+
+    /** {@link #decode} with each file name passed through {@code names}, so a reader can keep one String per file. */
+    static Decoded decode(byte[] log, int offset, UnaryOperator<String> names) {
         int available = log.length - offset;
         if (available < HEADER) {
             return null;
@@ -120,7 +126,7 @@ public final class WalCodec {
                     bytes = new byte[b.getInt()];
                     b.get(bytes);
                 }
-                record = new PageChange(type, statementId, new String(file, StandardCharsets.UTF_8),
+                record = new PageChange(type, statementId, names.apply(new String(file, StandardCharsets.UTF_8)),
                         block, slot, bytes);
             }
             if (b.position() != offset + HEADER + length) {

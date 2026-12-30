@@ -40,8 +40,8 @@ public final class StatementContext implements PageLog {
     }
 
     /**
-     * @param onPageCommitted called for each page the statement changed, once it is committed. Must not
-     *     throw: the statement can no longer fail. Not called on abort, which leaves no page changed
+     * @param onPageCommitted called for each page the statement changed, once it is committed. Should not
+     *     throw, as the statement can no longer fail. Not called on abort, which leaves no page changed
      */
     public StatementContext(WalWriter wal, BufferPool pool, Consumer<Block> onPageCommitted) {
         this.wal = wal;
@@ -56,6 +56,11 @@ public final class StatementContext implements PageLog {
 
     public State state() {
         return state;
+    }
+
+    /** Whether the statement took any page to change it. If not, no page and no index differs from before it. */
+    public boolean changedPages() {
+        return !changedBlocks.isEmpty();
     }
 
     /** Takes the page before it changes, so abort can put it back even if logging the change then fails. */
@@ -81,14 +86,29 @@ public final class StatementContext implements PageLog {
      * Appends COMMIT and forces the log through it: one fsync for the whole statement. Returns only
      * once the statement is durable; then releases its frames. They stay dirty: eviction or close writes
      * them later, and until then recovery can rebuild them from the log.
+     *
+     * <p>Once COMMIT is appended, a failure here is a {@link CommitOutcomeUnknownException}; an
+     * {@code Error} is rethrown with that exception attached as suppressed.
      */
     public void commit() throws IOException {
         requireActive();
-        long commitLsn = wal.append(new Commit(id));
-        wal.forceUpTo(commitLsn);
+        long commitLsn = wal.append(new Commit(id)); // a failure up to here: certainly not stored
+        try {
+            wal.forceUpTo(commitLsn);
+        } catch (IOException | RuntimeException e) {
+            throw new CommitOutcomeUnknownException(e);
+        } catch (Error e) {
+            e.addSuppressed(new CommitOutcomeUnknownException(null));
+            throw e;
+        }
         state = State.COMMITTED;
-        changedBlocks.forEach(onPageCommitted); // before the release, while the pool still has to keep the pages
-        pool.releaseOwnership(id);
+        try {
+            changedBlocks.forEach(onPageCommitted); // before the release, while the pool still has to keep the pages
+        } catch (RuntimeException e) {
+            System.err.println("WARNING: statement " + id + " is committed, but the work after the commit failed: " + e);
+        } finally {
+            pool.releaseOwnership(id);
+        }
     }
 
     /** Puts the pages this statement changed back to what they were before it (D-024). No-op after commit, and safe to call twice. */

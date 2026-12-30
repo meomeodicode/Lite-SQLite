@@ -28,6 +28,8 @@ public class Table implements Iterable<Record> {
     private final BufferPool bufferPool;
     private final FileManager fileManager;
     private List<TableIndex<?>> indexes;  // Add this field
+    /** True while the indexes may not match the pages: set after an abort, cleared by a complete rebuild. */
+    private boolean indexesStale;
     /** Null until {@link #buildFreeSpaceMap}. */
     private FreeSpaceMap freeSpace;
     
@@ -154,6 +156,7 @@ public class Table implements Iterable<Record> {
         }
 
         this.indexes = rebuiltIndexes;
+        this.indexesStale = false;
     }
 
     /**
@@ -161,7 +164,24 @@ public class Table implements Iterable<Record> {
      * INSERT may already have put its key in an index. Rebuild every index from the heap.
      */
     public void abortCleanup() throws IOException {
+        indexesStale = true; // first, so that it stays set however the rebuild fails
         rebuildIndexes();
+    }
+
+    /**
+     * Call before a statement uses this table: if the rebuild after an abort failed, rebuilds now, or
+     * throws, so that a stale index is never read.
+     */
+    public void rebuildStaleIndexes() {
+        if (!indexesStale) {
+            return;
+        }
+        try {
+            rebuildIndexes();
+        } catch (IOException | RuntimeException e) {
+            throw new IllegalStateException("The indexes of table '" + tableName
+                    + "' are stale after a failed statement and cannot be rebuilt: " + e.getMessage(), e);
+        }
     }
     
     /**

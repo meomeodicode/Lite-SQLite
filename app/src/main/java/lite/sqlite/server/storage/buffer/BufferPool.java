@@ -219,12 +219,15 @@ public class BufferPool {
         Block victimBlock = (Block) victim[0];
         Frame victimFrame = (Frame) victim[1];
         if (victimFrame.isDirty()) {
+            boolean written = false;
             try {
                 writePage(victimBlock, victimFrame.getPage());
-            } catch (IOException | RuntimeException e) {
-                // evict() already took it out of the cache: put it back, or its change is lost.
-                cache.put(victimBlock, victimFrame);
-                throw e;
+                written = true;
+            } finally {
+                // evict() already took it out of the cache: put it back, or its change is lost, on an Error too.
+                if (!written) {
+                    cache.put(victimBlock, victimFrame);
+                }
             }
         }
         victimFrame.reset();

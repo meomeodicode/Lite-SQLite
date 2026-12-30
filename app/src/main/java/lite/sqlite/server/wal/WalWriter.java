@@ -17,15 +17,19 @@ import lite.sqlite.server.storage.io.FileIOProvider;
  * buffered tail and makes it durable with one fsync. LSN = byte offset just past a record (D-018),
  * so "durable up to lsn" is one comparison.
  *
- * <p>Fail-stop: after a write or fsync fails, every later call throws. Bytes that failed to sync
- * may still sit in the OS page cache and reach disk with a later, successful fsync, which would make
- * a statement the client saw fail look committed. Postgres panics for the same reason ("fsyncgate",
+ * <p>Fail-stop: after a write or fsync fails, by an exception or an {@code Error}, every later call
+ * throws. Bytes that failed to sync may still sit in the OS page cache and reach disk with a later,
+ * successful fsync, which would make a statement the client saw fail look committed. Postgres panics for the same reason ("fsyncgate",
  * 2018). Recovery is a restart.
  */
 public final class WalWriter implements LogForcer, Closeable {
 
     public static final String FILE_NAME = "wal.log";
-    /** FR-011. Without a checkpoint (D-031) this is a lifetime limit: then the database only reads. */
+    /**
+     * FR-011. Without a checkpoint (D-031) this is a lifetime limit: then the database only reads. The
+     * limit is this or 1/8 of the heap, whichever is smaller, so that the heap that wrote a log can
+     * open it again (D-033).
+     */
     public static final long DEFAULT_SIZE_LIMIT = 1L << 30;
 
     private final FileIO file;
@@ -35,8 +39,10 @@ public final class WalWriter implements LogForcer, Closeable {
     private long appendedLsn;
     private long durableLsn;
     private long nextStatementId;
-    private long sizeLimit = DEFAULT_SIZE_LIMIT;
-    private IOException failure;
+    private long sizeLimit;
+    /** Whether the heap, not the cap, set {@link #sizeLimit}. */
+    private boolean limitFromHeap;
+    private Throwable failure;
     /** Told about every appended record, for display; null (the default) when nobody watches. */
     private Consumer<WalEntry> appendListener;
 
@@ -46,6 +52,9 @@ public final class WalWriter implements LogForcer, Closeable {
         this.appendedLsn = end;
         this.durableLsn = end;
         this.nextStatementId = nextStatementId;
+        long heapShare = Runtime.getRuntime().maxMemory() / 8;
+        this.limitFromHeap = heapShare < DEFAULT_SIZE_LIMIT;
+        this.sizeLimit = Math.min(DEFAULT_SIZE_LIMIT, heapShare);
     }
 
     /**
@@ -138,13 +147,15 @@ public final class WalWriter implements LogForcer, Closeable {
         checkUsable();
         byte[] bytes = WalCodec.encode(record);
         if (appendedLsn + bytes.length > sizeLimit) { // refused before buffering: nothing changes (FR-011)
-            throw new IOException("the log is full (" + sizeLimit + " bytes); the database accepts no more writes");
+            throw new IOException("the log is full (" + sizeLimit + " bytes); the database accepts no more writes"
+                    + (limitFromHeap ? "; the limit is 1/8 of the Java heap, so a larger -Xmx raises it" : ""));
+        }
+        // Before buffering: should the listener fail, no record may be left for a later force to write.
+        if (appendListener != null) {
+            appendListener.accept(new WalEntry(appendedLsn + bytes.length, record));
         }
         tail.write(bytes, 0, bytes.length);
         appendedLsn += bytes.length;
-        if (appendListener != null) {
-            appendListener.accept(new WalEntry(appendedLsn, record));
-        }
         return appendedLsn;
     }
 
@@ -167,8 +178,11 @@ public final class WalWriter implements LogForcer, Closeable {
             }
             file.force();
             durableLsn = writtenEnd;
-        } catch (IOException | RuntimeException e) {
-            failure = e instanceof IOException io ? io : new IOException(e);
+        } catch (Throwable e) {
+            failure = e; // first and without allocating: the failure may be that memory ran out
+            if (e instanceof Error error) {
+                throw error;
+            }
             throw new IOException("WAL write or fsync failed; the log is unusable until restart", e);
         }
     }
@@ -178,9 +192,10 @@ public final class WalWriter implements LogForcer, Closeable {
         appendListener = listener;
     }
 
-    /** For tests: a small limit instead of {@link #DEFAULT_SIZE_LIMIT}. */
+    /** For tests: a small limit instead of the computed one. */
     public synchronized void setSizeLimit(long bytes) {
         sizeLimit = bytes;
+        limitFromHeap = false;
     }
 
     public synchronized long durableLsn() {

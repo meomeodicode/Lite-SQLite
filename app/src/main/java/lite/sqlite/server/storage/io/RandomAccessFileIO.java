@@ -16,6 +16,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Production {@link FileIO}: a {@code RandomAccessFile} in {@code "rw"} mode. Writes go to the OS
  * page cache; durability comes only from {@link #force}. This replaces the old {@code "rws"} mode,
  * which synced every single write.
+ *
+ * <p>All I/O goes through the {@code RandomAccessFile}, never its channel: a {@code FileChannel} closes
+ * itself when its thread is interrupted, which broke the file until restart (B34). The methods are
+ * synchronized because a read or write is a seek and then a transfer.
  */
 public final class RandomAccessFileIO implements FileIO {
 
@@ -39,12 +43,13 @@ public final class RandomAccessFileIO implements FileIO {
      */
     private static final Set<Path> LOCKED_HERE = ConcurrentHashMap.newKeySet();
 
+    /** The most bytes in one call, so a large transfer needs no native buffer of its own size. */
+    private static final int CHUNK = 1 << 20;
+
     private final RandomAccessFile file;
-    private final FileChannel channel;
 
     public RandomAccessFileIO(Path path) throws IOException {
         this.file = new RandomAccessFile(path.toFile(), "rw");
-        this.channel = file.getChannel();
     }
 
     private static Closeable lockFile(Path file) throws IOException {
@@ -81,43 +86,68 @@ public final class RandomAccessFileIO implements FileIO {
     }
 
     @Override
-    public int read(long position, ByteBuffer dst) throws IOException {
+    public synchronized int read(long position, ByteBuffer dst) throws IOException {
+        int length = dst.remaining();
+        if (length == 0) {
+            return 0;
+        }
+        byte[] bytes = dst.hasArray() ? dst.array() : new byte[length];
+        int offset = dst.hasArray() ? dst.arrayOffset() + dst.position() : 0;
+        file.seek(position);
         int total = 0;
-        while (dst.hasRemaining()) {
-            int n = channel.read(dst, position + total);
+        while (total < length) {
+            int n = file.read(bytes, offset + total, Math.min(length - total, CHUNK));
             if (n < 0) {
-                return total == 0 ? -1 : total;
+                break;
             }
             total += n;
         }
-        return total;
+        if (dst.hasArray()) {
+            dst.position(dst.position() + total);
+        } else {
+            dst.put(bytes, 0, total);
+        }
+        return total == 0 ? -1 : total;
     }
 
     @Override
-    public void write(long position, ByteBuffer src) throws IOException {
-        long at = position;
+    public synchronized void write(long position, ByteBuffer src) throws IOException {
+        if (!src.hasRemaining()) {
+            return;
+        }
+        file.seek(position);
+        byte[] chunk = src.hasArray() ? null : new byte[Math.min(src.remaining(), CHUNK)];
         while (src.hasRemaining()) {
-            at += channel.write(src, at);
+            int n = Math.min(src.remaining(), CHUNK);
+            if (chunk == null) {
+                file.write(src.array(), src.arrayOffset() + src.position(), n);
+                src.position(src.position() + n);
+            } else {
+                src.get(chunk, 0, n);
+                file.write(chunk, 0, n);
+            }
         }
     }
 
     @Override
-    public long size() throws IOException {
-        return channel.size();
+    public synchronized long size() throws IOException {
+        return file.length();
     }
 
     @Override
-    public void force() throws IOException {
-        channel.force(true);
+    public synchronized void force() throws IOException {
+        file.getFD().sync();
     }
 
     @Override
-    public void truncate(long size) throws IOException {
-        channel.truncate(size);
+    public synchronized void truncate(long size) throws IOException {
+        if (size < file.length()) { // setLength would also grow the file
+            file.setLength(size);
+        }
     }
 
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
         file.close();
     }
 }

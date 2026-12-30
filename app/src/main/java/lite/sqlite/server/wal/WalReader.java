@@ -4,7 +4,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import lite.sqlite.server.storage.io.FileIO;
 
@@ -20,7 +22,8 @@ import lite.sqlite.server.storage.io.FileIO;
  * </ul>
  * A record with a valid CRC that is not a v1 record throws.
  *
- * <p>Reads the whole file into memory. Fine while the log is never cut (no checkpoint, D-014).
+ * <p>Reads the whole file into memory. Fine while the log is never cut (no checkpoint, D-014). A log
+ * that the heap cannot hold is refused before anything is allocated (B27).
  */
 public final class WalReader {
 
@@ -33,6 +36,15 @@ public final class WalReader {
      */
     public record Result(List<WalEntry> entries, long validEnd, State state, int commitsAfter) {}
 
+    /**
+     * Heap needed to open a log, per byte of it: the bytes, objects for every record and recovery's
+     * lists, plus room for the collector. Measured on the smallest records, the worst case: the least
+     * -Xmx that opens is 4.6 times the size of a 24 MiB log and 5.2 times that of a 4 MiB one, where the
+     * JVM itself counts. Keep it under 8: {@link WalWriter} stops at 1/8 of the heap, so a heap can
+     * always reopen the log it wrote.
+     */
+    static final int HEAP_PER_LOG_BYTE = 6;
+
     private WalReader() {
     }
 
@@ -41,6 +53,7 @@ public final class WalReader {
         if (size > Integer.MAX_VALUE) {
             throw new IOException("wal.log larger than 2 GiB is not supported: " + size + " bytes");
         }
+        requireHeapFor(size, Runtime.getRuntime().maxMemory());
         byte[] log = new byte[(int) size];
         ByteBuffer dst = ByteBuffer.wrap(log);
         while (dst.hasRemaining()) {
@@ -52,12 +65,24 @@ public final class WalReader {
         return parse(log);
     }
 
+    private static void requireHeapFor(long size, long heap) throws IOException {
+        long needed = size * HEAP_PER_LOG_BYTE;
+        if (needed > heap) {
+            long mib = 1L << 20;
+            // 5% on top: some collectors report a maximum heap a little under -Xmx.
+            long suggested = (needed + needed / 20 + mib - 1) / mib;
+            throw new IOException("wal.log is " + size + " bytes, too large to open with this Java heap of " + heap / mib
+                    + " MiB; start Java with -Xmx" + suggested + "m or more");
+        }
+    }
+
     /** The reader rules applied to log bytes already in memory. */
     public static Result parse(byte[] log) {
         List<WalEntry> entries = new ArrayList<>();
+        Map<String, String> names = new HashMap<>();
         int offset = 0;
         while (true) {
-            WalCodec.Decoded d = WalCodec.decode(log, offset);
+            WalCodec.Decoded d = WalCodec.decode(log, offset, name -> names.computeIfAbsent(name, first -> first));
             if (d == null) {
                 break;
             }
