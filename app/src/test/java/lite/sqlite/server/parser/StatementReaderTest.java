@@ -1,4 +1,4 @@
-package lite.sqlite.server.cmdinterface.domain.parserImpl;
+package lite.sqlite.server.parser;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -22,11 +22,10 @@ import lite.sqlite.server.model.domain.commands.DeleteData;
 import lite.sqlite.server.model.domain.commands.InsertData;
 import lite.sqlite.server.model.domain.commands.QueryData;
 import lite.sqlite.server.model.domain.commands.UpdateData;
-import lite.sqlite.server.parser.ParserImpl;
 
 /** Spec 003 slice 1: the parser accepts only the supported statement shapes and throws on the rest. */
 @DisplayName("SQL parser")
-class MySqlStatementVisitorTest {
+class StatementReaderTest {
 
     private static Object parse(String sql) {
         return new ParserImpl(sql).updateCmd();

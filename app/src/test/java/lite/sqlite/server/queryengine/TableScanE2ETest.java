@@ -10,6 +10,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,6 +19,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import lite.sqlite.cli.RowAddress;
 import lite.sqlite.cli.TableDto;
 import lite.sqlite.server.storage.Page;
 import lite.sqlite.testing.PageDamage;
@@ -81,6 +84,35 @@ class TableScanE2ETest {
         assertNull(select.getErrorMessage());
         assertEquals(total - rowsInBlock0, select.getRows().size(),
                 "rows in block 1 must still be returned after block 0 is emptied");
+    }
+
+    @Test
+    @DisplayName("rows come back by block, then slot, not in the order they were inserted")
+    void storageOrder() {
+        assertNull(engine.doUpdate("CREATE TABLE t (id INTEGER, pad VARCHAR(255))").getErrorMessage());
+        for (int id = 0; id < 40; id++) {
+            assertNull(engine.doUpdate("INSERT INTO t (id, pad) VALUES (" + id + ", '" + PAD + "')").getErrorMessage());
+        }
+        for (int id = 0; id < 8; id++) {
+            assertNull(engine.doUpdate("DELETE FROM t WHERE id = " + id).getErrorMessage());
+        }
+        // Goes into the space freed in block 0.
+        assertNull(engine.doUpdate("INSERT INTO t (id, pad) VALUES (100, '" + PAD + "')").getErrorMessage());
+
+        TableDto select = engine.doQuery("SELECT id FROM t");
+        assertNull(select.getErrorMessage());
+        List<RowAddress> addresses = select.getRowAddresses();
+        assertEquals(33, addresses.size());
+        assertTrue(addresses.get(32).page() > 0, "precondition: more than one block");
+        assertEquals(addresses.stream()
+                .sorted(Comparator.comparingInt(RowAddress::page).thenComparingInt(RowAddress::slot)).toList(), addresses);
+        int newest = select.getRows().indexOf(List.of("100"));
+        assertEquals(0, addresses.get(newest).page(), "precondition: the newest row is in block 0");
+        assertTrue(newest < select.getRows().indexOf(List.of("39")), "the newest row is not last");
+
+        engine.close();
+        engine = new QueryEngineImpl(dbDirectory);
+        assertEquals(select.getRows(), engine.doQuery("SELECT id FROM t").getRows(), "same order after a reopen");
     }
 
     @Test

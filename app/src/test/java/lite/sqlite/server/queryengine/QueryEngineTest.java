@@ -11,6 +11,7 @@ import lite.sqlite.cli.TableDto;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -267,6 +268,29 @@ public class QueryEngineTest {
         }
     
         @Test
+        @DisplayName("Should compare strings case-sensitively with =, with and without an index")
+        void testStringEqualityIsCaseSensitive() {
+            queryEngine.doUpdate("CREATE TABLE people (id INTEGER, name VARCHAR(20))");
+            queryEngine.doUpdate("INSERT INTO people (id, name) VALUES (1, 'Ann')");
+            queryEngine.doUpdate("INSERT INTO people (id, name) VALUES (2, 'ann')");
+
+            assertNameLookupIsCaseSensitive("scan");
+            // 'Ann' and 'ann' are different keys, so a unique index accepts both
+            assertNull(queryEngine.doCreateIndex("CREATE UNIQUE INDEX by_name ON people (name)").getErrorMessage());
+            assertNameLookupIsCaseSensitive("index");
+
+            queryEngine.doUpdate("UPDATE people SET id = 3 WHERE name = 'ANN'");
+            queryEngine.doUpdate("DELETE FROM people WHERE name = 'ann'");
+            assertEquals(List.of(List.of("1", "Ann")), queryEngine.doQuery("SELECT * FROM people").getRows());
+        }
+
+        private void assertNameLookupIsCaseSensitive(String path) {
+            assertEquals(List.of(List.of("1")), queryEngine.doQuery("SELECT id FROM people WHERE name = 'Ann'").getRows(), path);
+            assertEquals(List.of(List.of("2")), queryEngine.doQuery("SELECT id FROM people WHERE name = 'ann'").getRows(), path);
+            assertEquals(List.of(), queryEngine.doQuery("SELECT id FROM people WHERE name = 'ANN'").getRows(), path);
+        }
+
+        @Test
         @DisplayName("Should return error for non-existent table")
         void testTableNotFound() {
             // When: Querying a non-existent table
@@ -351,6 +375,33 @@ public class QueryEngineTest {
             assertTrue(ids.contains("2"), "Should include id=2");
             assertTrue(ids.contains("4"), "Should include id=4");
             assertFalse(ids.contains("3"), "Should not include id=3");
+        }
+
+        @Test
+        @DisplayName("Should refuse a second index with the same name and keep the first")
+        void testDuplicateIndexName() throws IOException {
+            queryEngine.doUpdate("CREATE TABLE marks (id INTEGER, grade INTEGER)");
+            queryEngine.doUpdate("INSERT INTO marks (id, grade) VALUES (1, 5)");
+            assertNull(queryEngine.doCreateIndex("CREATE UNIQUE INDEX i ON marks (id)").getErrorMessage());
+            Path catalog = testDbDirectory.toPath().resolve("catalog.dat");
+            byte[] before = Files.readAllBytes(catalog);
+
+            String error = queryEngine.doCreateIndex("CREATE UNIQUE INDEX i ON marks (grade)").getErrorMessage();
+
+            assertNotNull(error, "Second index named i should be refused");
+            assertTrue(error.contains("'i' already exists"), error);
+            assertArrayEquals(before, Files.readAllBytes(catalog), "catalog.dat should not change");
+            assertOnlyIdIsUnique(2);
+
+            queryEngine.close();
+            queryEngine = new QueryEngineImpl(testDbDirectory);
+            assertOnlyIdIsUnique(3);
+        }
+
+        private void assertOnlyIdIsUnique(int freshId) {
+            // grade 5 again: the refused unique index on grade must not exist
+            assertNull(queryEngine.doUpdate("INSERT INTO marks (id, grade) VALUES (" + freshId + ", 5)").getErrorMessage());
+            assertNotNull(queryEngine.doUpdate("INSERT INTO marks (id, grade) VALUES (1, 6)").getErrorMessage(), "id is unique");
         }
     }
     
