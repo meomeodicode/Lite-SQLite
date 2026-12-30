@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -28,6 +29,8 @@ final class EngineTrace {
 
     private final Set<PageRef> pagesRead = new LinkedHashSet<>();
     private final Deque<WalEntry> log = new ArrayDeque<>();
+    /** Pages the last statement wrote log records for; not limited to the records still in {@code log}. */
+    private final Set<PageRef> pagesChanged = new HashSet<>();
     /** Records after this LSN belong to the last statement. */
     private long statementStart;
     private Access access;
@@ -39,6 +42,7 @@ final class EngineTrace {
 
     void begin() {
         pagesRead.clear();
+        pagesChanged.clear();
         access = null;
         statementStart = log.isEmpty() ? 0 : log.getLast().lsn();
     }
@@ -52,6 +56,9 @@ final class EngineTrace {
             log.removeFirst();
         }
         log.addLast(entry);
+        if (entry.record() instanceof PageChange change) {
+            pagesChanged.add(ref(change.file(), change.block()));
+        }
     }
 
     void accessed(String table, String index, int tablePages) {
@@ -69,7 +76,8 @@ final class EngineTrace {
                         t.getIndexes().stream().map(TableIndex::getIndexName).toList()))
                 .sorted(Comparator.comparing(TableInfo::name))
                 .toList();
-        return new EngineSnapshot(pool.getPoolSize(), List.copyOf(cached), List.copyOf(pagesRead), access, lines, infos);
+        return new EngineSnapshot(pool.getPoolSize(), List.copyOf(cached), List.copyOf(pagesRead), pagesChanged.size(), access,
+                lines, infos);
     }
 
     private LogLine line(WalEntry entry) {

@@ -9,12 +9,13 @@ import java.util.List;
  * @param capacity  frames in the buffer pool
  * @param cached    pages in the pool, ordered by table and page
  * @param pagesRead distinct pages the last statement used, whether from memory or from disk
+ * @param pagesChanged how many distinct pages the last statement changed
  * @param access    how the last SELECT found its rows; null for any other statement
  * @param log       the newest log records, oldest first
  * @param tables    every table with its columns, ordered by name
  */
-public record EngineSnapshot(int capacity, List<CachedPage> cached, List<PageRef> pagesRead, Access access,
-        List<LogLine> log, List<TableInfo> tables) {
+public record EngineSnapshot(int capacity, List<CachedPage> cached, List<PageRef> pagesRead, int pagesChanged,
+        Access access, List<LogLine> log, List<TableInfo> tables) {
 
     public record PageRef(String table, int page) {
     }

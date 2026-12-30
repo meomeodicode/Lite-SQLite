@@ -1,5 +1,6 @@
 package lite.sqlite.server.demo;
 
+import lite.sqlite.cli.SqlInput;
 import lite.sqlite.cli.TableDto;
 import lite.sqlite.cli.TablePrinter;
 import lite.sqlite.server.datastructure.BplusTree.BplusTree;
@@ -7,6 +8,8 @@ import lite.sqlite.server.queryengine.QueryEngine;
 import lite.sqlite.server.queryengine.QueryEngineImpl;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /**
  * Simple command-line tool for testing basic query engine functionality.
@@ -26,11 +29,10 @@ public class TestCLI {
         System.out.println("=======================");
         
         try {
-            // Clean up old data
-            cleanupTestData();
-            
-            // Initialize engine
-            engine = new QueryEngineImpl();
+            // A database of this run's own, never the app's database/
+            Path database = Files.createTempDirectory("lite-sqlite-test-cli");
+            System.out.println("Database: " + database);
+            engine = new QueryEngineImpl(database.toFile());
             
             // Run basic tests
             testBasicFunctionality();
@@ -117,16 +119,7 @@ public class TestCLI {
     private static void execute(String sql) {
         System.out.println("\nSQL: " + sql);
         
-        TableDto result;
-        
-        // Route to appropriate method based on SQL type
-        if (sql.trim().toUpperCase().startsWith("SELECT")) {
-            result = engine.doQuery(sql);
-        } else if (sql.trim().toUpperCase().contains("CREATE INDEX")) {
-            result = engine.doCreateIndex(sql);
-        } else {
-            result = engine.doUpdate(sql);
-        }
+        TableDto result = SqlInput.run(engine, sql);
         
         // Print result or error
         if (result.getErrorMessage() != null) {
@@ -135,17 +128,6 @@ public class TestCLI {
             System.out.println("✅ SUCCESS");
             if (!result.getRows().isEmpty()) {
                 printer.print(result);
-            }
-        }
-    }
-    
-    private static void cleanupTestData() {
-        File dbDir = new File("database");
-        if (dbDir.exists()) {
-            for (File file : dbDir.listFiles()) {
-                if (file.getName().endsWith(".tbl")) {
-                    file.delete();
-                }
             }
         }
     }

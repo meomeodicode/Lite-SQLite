@@ -6,10 +6,7 @@ import java.util.List;
 public class TablePrinter {
 
     public void print(TableDto tableDto) {
-        
-        System.out.println("DEBUG: TablePrinter received: columns=" + tableDto.getColumnNames() + 
-                         ", rows=" + (tableDto.getRows() != null ? tableDto.getRows().size() : "null"));
-        
+
         List<String> headers = tableDto.getColumnNames();
         List<List<String>> rows = tableDto.getRows();
         

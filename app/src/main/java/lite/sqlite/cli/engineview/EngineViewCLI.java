@@ -6,6 +6,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 import org.jline.keymap.BindingReader;
 import org.jline.keymap.KeyMap;
@@ -31,6 +32,8 @@ public final class EngineViewCLI implements CLI {
     private static final String PASTE_END = "\033[201~";
     private static final String ENTER_SCREEN = "\033[?1049h\033[?2004h";
     private static final String LEAVE_SCREEN = "\033[?2004l\033[?1049l\033[?25h\033[0m";
+    private static final Pattern WARNING = Pattern.compile("(?i)\\bwarn(ing)?\\b|\\bfail(ed|ure)?\\b");
+    private static final Pattern STACK_TRACE = Pattern.compile("^(\\s+(at|\\.\\.\\.) |Caused by:|[\\w$.]+(Exception|Error)\\b).*");
 
     private final Terminal terminal;
     private final QueryEngineImpl engine;
@@ -42,6 +45,10 @@ public final class EngineViewCLI implements CLI {
     /** Statements offered one after another at an empty prompt; Enter runs the one shown. */
     private final List<String> suggestions;
     private final List<String> history = new ArrayList<>();
+    /** What the engine prints while the view is up. */
+    private final ByteArrayOutputStream errors = new ByteArrayOutputStream();
+    /** Every warning so far, printed again once the screen is left. */
+    private final List<String> warnings = new ArrayList<>();
     private final StringBuilder text = new StringBuilder();
     private int cursor;
     private int back;
@@ -67,8 +74,7 @@ public final class EngineViewCLI implements CLI {
     public void start() {
         // The engine prints stack traces for failed statements; on this screen they would land on top of the view.
         PrintStream realErr = System.err;
-        ByteArrayOutputStream hidden = new ByteArrayOutputStream();
-        System.setErr(new PrintStream(hidden, true, StandardCharsets.UTF_8));
+        System.setErr(new PrintStream(errors, true, StandardCharsets.UTF_8));
         Attributes before = terminal.enterRawMode();
         running = true;
         try {
@@ -100,6 +106,8 @@ public final class EngineViewCLI implements CLI {
             terminal.flush();
             terminal.setAttributes(before);
             System.setErr(realErr);
+            newWarnings(); // any that came after the last statement
+            warnings.forEach(realErr::println);
             stop();
         }
     }
@@ -155,7 +163,8 @@ public final class EngineViewCLI implements CLI {
             case TEXT -> insert(keys.getLastBinding());
             case PASTE -> {
                 String pasted = keys.readStringUntil(PASTE_END);
-                insert(pasted == null ? "" : pasted.replaceAll("\\s*\\R\\s*", " "));
+                // Line ends stay: they end "--" comments and may be part of a string.
+                insert(pasted == null ? "" : pasted.replaceAll("\\r\\n?", "\n"));
             }
             case ENTER -> submit();
             case BACKSPACE -> {
@@ -227,8 +236,28 @@ public final class EngineViewCLI implements CLI {
         back = 0;
         setText("");
         session.run(input);
+        newWarnings().forEach(session::warn);
         scroll = screen.scrollToNewest(session, panel, terminal.getWidth(), terminal.getHeight());
         running &= !session.wantsQuit();
+    }
+
+    /** Takes what the engine has printed since the last call and keeps the warnings in it. */
+    private List<String> newWarnings() {
+        String printed;
+        synchronized (errors) { // a write between reading and clearing would be lost
+            printed = errors.toString(StandardCharsets.UTF_8);
+            errors.reset();
+        }
+        List<String> found = warningLines(printed);
+        warnings.addAll(found);
+        return found;
+    }
+
+    /** The warnings in the engine's error output, without the stack traces of failed statements. */
+    static List<String> warningLines(String printed) {
+        return printed.lines()
+                .filter(line -> WARNING.matcher(line).find() && !STACK_TRACE.matcher(line).matches())
+                .toList();
     }
 
     private long elapsedMillis() {
@@ -257,7 +286,7 @@ public final class EngineViewCLI implements CLI {
         }
         String placeholder = suggestions.isEmpty() ? "type SQL, or .help" : suggestions.get(nextSuggestion);
         int step = (int) (elapsedMillis() / EngineViewScreen.STEP_MILLIS);
-        Frame frame = screen.draw(session, new Input(text.toString(), cursor, placeholder, scroll, panel, step), database, width, height);
+        Frame frame = screen.draw(session, new Input(text.toString().replace('\n', ' '), cursor, placeholder, scroll, panel, step), database, width, height);
         scroll = Math.min(scroll, frame.maxScroll());
         bar = frame.bar();
         show(frame.canvas());

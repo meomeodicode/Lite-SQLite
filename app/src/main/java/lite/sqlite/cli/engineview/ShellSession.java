@@ -7,10 +7,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import lite.sqlite.cli.RowAddress;
+import lite.sqlite.cli.SqlInput;
 import lite.sqlite.cli.TableDto;
 import lite.sqlite.server.queryengine.EngineSnapshot;
 import lite.sqlite.server.queryengine.EngineSnapshot.Access;
-import lite.sqlite.server.queryengine.EngineSnapshot.LogLine;
 import lite.sqlite.server.queryengine.EngineSnapshot.TableInfo;
 import lite.sqlite.server.queryengine.QueryEngineImpl;
 
@@ -35,8 +35,6 @@ final class ShellSession {
 
     static final int MAX_ENTRIES = 50;
     private static final int MAX_ROWS = 200;
-    private static final Pattern FIRST_WORD = Pattern.compile("^\\s*(\\w+)");
-    private static final Pattern CREATE_INDEX = Pattern.compile("(?is)^\\s*create\\s+(unique\\s+)?index\\b.*");
     private static final Pattern TABLE_NAME = Pattern.compile("(?i)\\b(?:from|into|update|on)\\s+(\\w+)");
     private static final Pattern ONE_EQUALITY = Pattern.compile("(?is).*\\bwhere\\s+(\\w+)\\s*=\\s*('[^']*'|[^\\s']+)\\s*;?\\s*$");
     private static final List<String> STATEMENTS = List.of("select", "insert", "update", "delete", "create");
@@ -70,15 +68,24 @@ final class ShellSession {
         return quit;
     }
 
-    /** Runs every statement in {@code input}, separated by semicolons. */
+    /** Runs every statement in {@code input}, separated by semicolons, up to the first exit. */
     void run(String input) {
         for (String statement : split(input)) {
-            if (statement.startsWith(".") || statement.equalsIgnoreCase("exit") || statement.equalsIgnoreCase("quit")) {
-                command(statement);
+            if (SqlInput.isExit(statement)) {
+                quit = true;
+                return;
+            }
+            if (SqlInput.verb(statement).startsWith(".")) {
+                command(SqlInput.code(statement));
             } else {
                 add(execute(statement));
             }
         }
+    }
+
+    /** Shows a warning the engine printed while it ran the last statements. */
+    void warn(String warning) {
+        add(Entry.message("-- engine warning", warning, Tone.BAD));
     }
 
     private void add(Entry entry) {
@@ -90,7 +97,6 @@ final class ShellSession {
 
     private void command(String text) {
         switch (text.toLowerCase(Locale.ROOT)) {
-            case ".quit", ".exit", "exit", "quit" -> quit = true;
             case ".clear" -> entries.clear();
             case ".tables" -> add(tables(text));
             case ".help" -> add(new Entry(text, List.of("type", "to"), List.of(
@@ -113,24 +119,23 @@ final class ShellSession {
     }
 
     private Entry execute(String sql) {
-        Matcher word = FIRST_WORD.matcher(sql);
-        String verb = word.find() ? word.group(1).toLowerCase(Locale.ROOT) : "";
+        String verb = SqlInput.verb(sql);
+        String shown = oneLine(sql);
         if (!STATEMENTS.contains(verb)) {
             how = "Nothing ran.";
-            return Entry.message(sql, "Not a statement this database knows. Type .help for the list.", Tone.BAD);
+            return Entry.message(shown, "Not a statement this database knows. Type .help for the list.", Tone.BAD);
         }
 
         TableDto result;
         try {
-            result = verb.equals("select") ? engine.doQuery(sql)
-                    : CREATE_INDEX.matcher(sql).matches() ? engine.doCreateIndex(sql) : engine.doUpdate(sql);
+            result = SqlInput.run(engine, sql);
         } catch (RuntimeException e) {
             result = TableDto.forError(String.valueOf(e.getMessage()));
         }
         snapshot = engine.snapshot();
         if (result.getErrorMessage() != null) {
             how = "The statement failed and changed nothing.";
-            return Entry.message(sql, explain(sql, result.getErrorMessage()), Tone.BAD);
+            return Entry.message(shown, explain(SqlInput.code(sql), result.getErrorMessage()), Tone.BAD);
         }
         return verb.equals("select") ? selected(sql, result) : changed(sql, verb, result);
     }
@@ -151,7 +156,7 @@ final class ShellSession {
                     : "Read the whole table, " + count(total, "page") + "."
                             + (equality.matches() ? " There is no index on " + equality.group(1) + "." : "");
         }
-        return new Entry(sql, result.getColumnNames(), List.copyOf(rows.subList(0, shown)),
+        return new Entry(oneLine(sql), result.getColumnNames(), List.copyOf(rows.subList(0, shown)),
                 result.getRowAddresses() == null ? null : List.copyOf(result.getRowAddresses().subList(0, shown)),
                 note, Tone.NORMAL, access == null ? -1 : read, total);
     }
@@ -159,12 +164,11 @@ final class ShellSession {
     private Entry changed(String sql, String verb, TableDto result) {
         if (verb.equals("create")) {
             how = "The table list on disk was updated.";
-            return Entry.message(sql, CREATE_INDEX.matcher(sql).matches() ? "Index created" : "Table created", Tone.GOOD);
+            return Entry.message(oneLine(sql), SqlInput.isCreateIndex(sql) ? "Index created" : "Table created", Tone.GOOD);
         }
-        long pages = snapshot.log().stream().filter(LogLine::byLastStatement).map(LogLine::ref)
-                .filter(ref -> ref != null).distinct().count();
+        int pages = snapshot.pagesChanged();
         how = pages == 0 ? "No row matched, so no page changed."
-                : "Saved to the log on disk first. " + count((int) pages, "page")
+                : "Saved to the log on disk first. " + count(pages, "page")
                         + " changed in memory and will reach the table file later.";
         String affected = result.getRows().get(0).get(0).replaceAll("\\D.*", "");
         String done = switch (verb) {
@@ -172,7 +176,7 @@ final class ShellSession {
             case "delete" -> " deleted";
             default -> " updated";
         };
-        return Entry.message(sql, count(Integer.parseInt(affected), "row") + done, Tone.GOOD);
+        return Entry.message(oneLine(sql), count(Integer.parseInt(affected), "row") + done, Tone.GOOD);
     }
 
     /** The engine's message, or a more helpful one when the table name is unknown. */
@@ -210,22 +214,13 @@ final class ShellSession {
         return n + " " + noun + (n == 1 ? "" : "s");
     }
 
-    /** Splits at semicolons outside quotes; drops empty parts. */
+    /** A statement as the results list shows it; the engine gets it with its line ends. */
+    private static String oneLine(String sql) {
+        return sql.replaceAll("\\s*\\R\\s*", " ");
+    }
+
+    /** Splits as the plain shell does. */
     static List<String> split(String input) {
-        List<String> parts = new ArrayList<>();
-        StringBuilder part = new StringBuilder();
-        boolean quoted = false;
-        for (char c : input.toCharArray()) {
-            quoted ^= c == '\'';
-            if (c == ';' && !quoted) {
-                parts.add(part.toString().trim());
-                part.setLength(0);
-            } else {
-                part.append(c);
-            }
-        }
-        parts.add(part.toString().trim());
-        parts.removeIf(String::isEmpty);
-        return parts;
+        return SqlInput.split(input);
     }
 }

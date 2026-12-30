@@ -1,6 +1,9 @@
 package lite.sqlite.cli;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import lite.sqlite.server.queryengine.QueryEngine;
 import lite.sqlite.server.queryengine.QueryEngineImpl;
@@ -10,15 +13,16 @@ public class ManualDebugRunner {
     private final QueryEngine engine;
     private final TablePrinter printer;
 
-    public ManualDebugRunner() {
-        this.engine = new QueryEngineImpl();
+    /** @param database directory of this run's own database */
+    public ManualDebugRunner(File database) {
+        this.engine = new QueryEngineImpl(database);
         this.printer = new TablePrinter();
     }
 
-    public static void main(String[] args) {
-        cleanupDatabaseFolder();
-        ManualDebugRunner runner = new ManualDebugRunner();
-        runner.run();
+    public static void main(String[] args) throws IOException {
+        Path database = Files.createTempDirectory("lite-sqlite-manual"); // never the app's database/
+        System.out.println("Database: " + database);
+        new ManualDebugRunner(database.toFile()).run();
     }
 
     private void run() {
@@ -41,15 +45,7 @@ public class ManualDebugRunner {
         System.out.println("=== " + title + " ===");
         System.out.println("SQL: " + sql);
 
-        TableDto result;
-        String normalized = sql.trim().toLowerCase();
-        if (normalized.startsWith("select")) {
-            result = engine.doQuery(sql);
-        } else if (normalized.startsWith("create index")) {
-            result = engine.doCreateIndex(sql);
-        } else {
-            result = engine.doUpdate(sql);
-        }
+        TableDto result = SqlInput.run(engine, sql);
 
         if (result.getErrorMessage() != null) {
             System.out.println(result.getErrorMessage());
@@ -60,24 +56,6 @@ public class ManualDebugRunner {
             printer.print(result);
         } else {
             System.out.println("OK");
-        }
-    }
-
-    private static void cleanupDatabaseFolder() {
-        File dbDir = new File("database");
-        if (!dbDir.exists()) {
-            return;
-        }
-
-        File[] files = dbDir.listFiles();
-        if (files == null) {
-            return;
-        }
-
-        for (File file : files) {
-            if (file.getName().endsWith(".tbl")) {
-                file.delete();
-            }
         }
     }
 }
