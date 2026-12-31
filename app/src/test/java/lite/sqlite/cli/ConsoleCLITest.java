@@ -1,15 +1,20 @@
 package lite.sqlite.cli;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -27,24 +32,38 @@ class ConsoleCLITest {
     Path tempDir;
 
     private String output;
+    private String errors;
 
     private File database() {
         return tempDir.resolve("database").toFile();
     }
 
     private void type(QueryEngineImpl engine, String input) {
+        type(engine, input, false);
+    }
+
+    private void type(QueryEngineImpl engine, String input, boolean demo) {
+        type(engine, new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)), demo);
+    }
+
+    private void type(QueryEngineImpl engine, InputStream input, boolean demo) {
         InputStream in = System.in;
         PrintStream out = System.out;
+        PrintStream err = System.err;
         ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        ByteArrayOutputStream capturedErrors = new ByteArrayOutputStream();
         try {
-            System.setIn(new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)));
+            System.setIn(input);
             System.setOut(new PrintStream(captured, true, StandardCharsets.UTF_8));
-            new ConsoleCLI(engine).start();
+            System.setErr(new PrintStream(capturedErrors, true, StandardCharsets.UTF_8));
+            new ConsoleCLI(engine, demo).start();
         } finally {
             System.setIn(in);
             System.setOut(out);
+            System.setErr(err);
         }
         output = captured.toString(StandardCharsets.UTF_8);
+        errors = capturedErrors.toString(StandardCharsets.UTF_8);
     }
 
     private List<String> callsFor(String input) {
@@ -68,10 +87,66 @@ class ConsoleCLITest {
     }
 
     @Test
-    @DisplayName("An unterminated last statement runs at end of input; trailing blank lines do not")
+    @DisplayName(".learn and .next work without a semicolon, only in the demo, and blank lines run nothing")
+    void lessons() {
+        RecordingEngine demo = new RecordingEngine(database());
+        type(demo, "\n\n.learn\n.learn 2\n.next\n.next;\n", true);
+        assertEquals(List.of("query:SELECT * FROM orders WHERE item = 'Atlas'", "query:SELECT * FROM orders WHERE id = 542"), demo.calls);
+        assertTrue(output.contains("Full scan or index"), output);
+
+        RecordingEngine own = new RecordingEngine(database());
+        type(own, ".learn 2\n.next\n", false);
+        assertEquals(List.of(), own.calls);
+        assertTrue(output.contains("--demo"), output);
+    }
+
+    @Test
+    @DisplayName("A last statement without a semicolon does not run, and the shell says so")
     void endOfInput() {
-        assertEquals(List.of("query:SELECT 1", "query:SELECT 2"), callsFor("SELECT 1;\nSELECT 2\n"));
-        assertEquals(List.of("query:SELECT 1"), callsFor("SELECT 1;\n\n"));
+        assertEquals(List.of("query:SELECT 1"), callsFor("SELECT 1;\nSELECT 2\n"));
+        assertTrue(errors.contains("Not run") && errors.contains("SELECT 2"), errors);
+        assertEquals(List.of("query:SELECT 1"), callsFor("SELECT 1;\nDELETE FROM t"));
+        assertTrue(errors.contains("DELETE FROM t"), errors);
+
+        assertEquals(List.of("query:SELECT 1"), callsFor("SELECT 1;\n\n-- done\n"));
+        assertEquals("", errors, "nothing was left out");
+        assertEquals(List.of("query:SELECT 1"), callsFor("SELECT 1;\nexit"));
+        assertEquals("", errors, "exit needs no semicolon");
+    }
+
+    /** B41: the shell must not run the first line of a statement whose WHERE it could not read. */
+    @Test
+    @DisplayName("Input that ends or fails before WHERE changes no row and no log byte")
+    void unfinishedWrite() throws IOException {
+        InputStream broken = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("test read fault");
+            }
+        };
+        type(new QueryEngineImpl(database()), """
+                CREATE TABLE t (id INTEGER, v VARCHAR(20));
+                INSERT INTO t (id, v) VALUES (1, 'a');
+                INSERT INTO t (id, v) VALUES (2, 'b');
+                """);
+        Path log = database().toPath().resolve("wal.log");
+        byte[] before = Files.readAllBytes(log);
+
+        for (String sql : List.of("DELETE FROM t\n", "UPDATE t SET v = 'z'\n")) {
+            for (InputStream rest : List.of(broken, InputStream.nullInputStream())) {
+                type(new QueryEngineImpl(database()),
+                        new SequenceInputStream(new ByteArrayInputStream(sql.getBytes(StandardCharsets.UTF_8)), rest), false);
+                assertTrue(errors.contains("Not run") && errors.contains(sql.strip()), errors);
+                assertEquals(rest == broken, errors.contains("test read fault"), errors);
+                assertArrayEquals(before, Files.readAllBytes(log), sql);
+                QueryEngineImpl reopened = new QueryEngineImpl(database());
+                try {
+                    assertEquals(List.of(List.of("1", "a"), List.of("2", "b")), reopened.doQuery("SELECT * FROM t").getRows());
+                } finally {
+                    reopened.close();
+                }
+            }
+        }
     }
 
     @Test

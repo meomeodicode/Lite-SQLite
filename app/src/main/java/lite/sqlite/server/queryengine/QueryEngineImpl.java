@@ -338,6 +338,11 @@ public class QueryEngineImpl implements QueryEngine {
         return tables.get(tableName);
     }
 
+    /** For tests in this package: to look at a page as it is in memory. */
+    BufferPool bufferPoolForTest() {
+        return bufferPool;
+    }
+
     private Path tableFile(String tableName) {
         return dbDirectory.toPath().resolve(tableName + ".tbl");
     }

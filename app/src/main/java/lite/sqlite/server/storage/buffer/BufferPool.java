@@ -44,6 +44,7 @@ public class BufferPool {
         }
     }
 
+    /** Counts as one use of the page for LRU-2; unpinning, changing or flushing it does not. */
     public Page pinBlock(Block block) throws IOException {
         lock.writeLock().lock();
         try {
@@ -77,7 +78,7 @@ public class BufferPool {
     public void unpinBlock(Block blockId) {
         lock.writeLock().lock();
         try {
-            Frame frame = cache.get(blockId);
+            Frame frame = cache.peek(blockId);
             if (frame != null) {
                 frame.unpin();
             }
@@ -89,7 +90,7 @@ public class BufferPool {
     public void flushBlock(Block blockId) throws IOException {
         lock.readLock().lock();
         try {
-            Frame frame = cache.get(blockId);
+            Frame frame = cache.peek(blockId);
             if (frame != null && frame.isDirty() && !frame.isOwned()) {
                 writePage(blockId, frame.getPage());
                 frame.setDirty(false);
@@ -137,7 +138,7 @@ public class BufferPool {
     public void markDirtyBlock(Block block) {
         lock.writeLock().lock();
         try {
-            Frame frame = cache.get(block);
+            Frame frame = cache.peek(block);
             if (frame != null) {
                 frame.setDirty(true);
             }
@@ -156,7 +157,7 @@ public class BufferPool {
     public void own(Block block, long statementId) {
         lock.writeLock().lock();
         try {
-            Frame frame = cache.get(block);
+            Frame frame = cache.peek(block);
             if (frame == null) {
                 throw new IllegalStateException("block " + block + " is not in the buffer pool");
             }

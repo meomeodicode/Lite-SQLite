@@ -191,7 +191,7 @@ class EngineViewTest {
         run("SELECT * FROM orders WHERE id = 542");
         String screen = draw("", true, WIDTH, HEIGHT).canvas().plainText();
         for (String expected : List.of("page:slot", "542", "Rope", "read 1 of ", "Used index idx_orders_id",
-                "of 50 frames", "commit", "database/ with 2 tables", "hide engine")) {
+                "of 50 frames", "commit", "database/ with 3 tables", "hide engine")) {
             assertTrue(screen.contains(expected), expected + " missing from\n" + screen);
         }
         assertFalse(draw("", false, WIDTH, HEIGHT).canvas().plainText().contains("of 50 frames"), "F2 hides the panel");

@@ -49,7 +49,7 @@ public class App {
             }
             terminal.close();
         }
-        return new ConsoleCLI(engine);
+        return new ConsoleCLI(engine, demo);
     }
 
     private static QueryEngineImpl openDemo() throws IOException {

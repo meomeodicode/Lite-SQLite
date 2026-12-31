@@ -62,26 +62,7 @@ public class Schema {
         }
         return names;
     }
-    
 
-    public int calculateRecordSize(Object[] record) {
-        int size = 0;
-        for (int i = 0; i < columns.size(); i++) {
-            Column column = columns.get(i);
-            switch (column.getType()) {
-                case INTEGER:
-                    size += 4; 
-                    break;
-                case VARCHAR:
-                    String strValue = i < record.length && record[i] != null ? 
-                                    record[i].toString() : "";
-                    size += 1 + Math.min(strValue.getBytes().length, 255); 
-                    break;
-            }
-        }
-        return size;
-    }
-    
     @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();

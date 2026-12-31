@@ -6,6 +6,7 @@ import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import lite.sqlite.cli.Lessons;
 import lite.sqlite.cli.RowAddress;
 import lite.sqlite.cli.SqlInput;
 import lite.sqlite.cli.TableDto;
@@ -45,10 +46,18 @@ final class ShellSession {
     private EngineSnapshot snapshot;
     private String how = "Run a statement to see which pages it reads.";
     private boolean quit;
+    /** Null outside the demo database. */
+    private final Lessons lessons;
 
     /** The caller keeps ownership of {@code engine} and closes it. */
     ShellSession(QueryEngineImpl engine) {
+        this(engine, false);
+    }
+
+    /** @param demo whether {@code engine} holds the sample tables, which the lessons need */
+    ShellSession(QueryEngineImpl engine, boolean demo) {
         this.engine = engine;
+        this.lessons = demo ? new Lessons() : null;
         engine.startTracing();
         snapshot = engine.snapshot();
     }
@@ -63,6 +72,23 @@ final class ShellSession {
 
     String how() {
         return how;
+    }
+
+    /** The statement the lessons suggest next, or null. */
+    String suggestion() {
+        return lessons == null || lessons.current() == null ? null : lessons.current().sql();
+    }
+
+    /** Runs the suggested statement and says what to notice; does nothing when there is none. */
+    void runSuggestion() {
+        if (suggestion() == null) {
+            return;
+        }
+        Lessons.Step step = lessons.current();
+        String heading = "-- " + lessons.heading();
+        lessons.advance();
+        run(step.sql());
+        add(Entry.message(heading, step.note(), Tone.NORMAL));
     }
 
     boolean wantsQuit() {
@@ -97,15 +123,43 @@ final class ShellSession {
     }
 
     private void command(String text) {
+        String[] words = text.toLowerCase(Locale.ROOT).split("\\s+", 2);
+        if (words[0].equals(".learn") || words[0].equals(".next")) {
+            learn(text, words);
+            return;
+        }
         switch (text.toLowerCase(Locale.ROOT)) {
             case ".clear" -> entries.clear();
             case ".tables" -> add(tables(text));
             case ".help" -> add(new Entry(text, List.of("type", "to"), List.of(
                     List.of("any SQL", "SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, CREATE INDEX"),
+                    List.of(".learn, .learn 2", "list the lessons, or start one (with --demo)"),
+                    List.of(".next", "run the suggested statement; so does Enter at an empty prompt"),
                     List.of(".tables", "list tables, columns and indexes"),
                     List.of(".clear", "clear the screen"),
                     List.of(".quit", "close the database")), null, "PgUp, PgDn or the mouse wheel scroll. Hold Shift to select text with the mouse.", Tone.NORMAL, -1, 0));
             default -> add(Entry.message(text, "No command " + text + ". Type .help for the list.", Tone.BAD));
+        }
+    }
+
+    private void learn(String text, String[] words) {
+        if (lessons == null) {
+            add(Entry.message(text, Lessons.DEMO_ONLY, Tone.NORMAL));
+        } else if (words[0].equals(".next")) {
+            if (suggestion() == null) {
+                add(Entry.message(text, "That was the last lesson. .learn lists them all.", Tone.NORMAL));
+            }
+            runSuggestion();
+        } else if (words.length == 1) {
+            List<List<String>> rows = new ArrayList<>();
+            for (Lessons.Lesson lesson : Lessons.ALL) {
+                rows.add(List.of(String.valueOf(rows.size() + 1), lesson.title(), String.valueOf(lesson.steps().size())));
+            }
+            add(new Entry(text, List.of("", "lesson", "steps"), rows, null, "Type .learn and a number to start one.", Tone.NORMAL, -1, 0));
+        } else if (lessons.start(words[1])) {
+            add(Entry.message(text, "Press Enter at the empty prompt to run each suggested statement.", Tone.NORMAL));
+        } else {
+            add(Entry.message(text, "There is no lesson " + words[1] + ". Type .learn for the list.", Tone.BAD));
         }
     }
 

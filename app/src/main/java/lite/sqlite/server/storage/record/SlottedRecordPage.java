@@ -8,6 +8,7 @@ import lite.sqlite.server.storage.table.RecordId;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -397,7 +398,7 @@ public class SlottedRecordPage {
                     
                 case VARCHAR:
                     String strValue = value != null ? value.toString() : "";
-                    byte[] stringBytes = strValue.getBytes();
+                    byte[] stringBytes = strValue.getBytes(StandardCharsets.UTF_8);
                     int length = Math.min(stringBytes.length, 255);
                     
                     buffer.put((byte)length);
@@ -438,7 +439,7 @@ public class SlottedRecordPage {
                     
                     byte[] stringBytes = new byte[length];
                     buffer.get(stringBytes, 0, length);
-                    record[i] = new String(stringBytes);
+                    record[i] = new String(stringBytes, StandardCharsets.UTF_8);
                     break;
             }
         }
@@ -475,7 +476,7 @@ public class SlottedRecordPage {
                     // 1 byte for length + string bytes
                     String strValue = i < record.length && record[i] != null ? 
                                     record[i].toString() : "";
-                    size += 1 + Math.min(strValue.getBytes().length, 255);
+                    size += 1 + Math.min(strValue.getBytes(StandardCharsets.UTF_8).length, 255);
                     break;
             }
         }

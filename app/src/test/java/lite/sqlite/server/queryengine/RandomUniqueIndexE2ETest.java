@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -16,6 +17,8 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.IntPredicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.DisplayName;
@@ -24,6 +27,8 @@ import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.api.io.TempDir;
 
 import lite.sqlite.cli.TableDto;
+import lite.sqlite.server.storage.Block;
+import lite.sqlite.server.storage.Page;
 import lite.sqlite.server.storage.index.TableIndex;
 import lite.sqlite.server.storage.record.Record;
 import lite.sqlite.server.storage.table.RecordId;
@@ -44,6 +49,8 @@ class RandomUniqueIndexE2ETest {
     private static final String EMOJI = "\ud83d\ude00";
     private static final List<String> SPECIAL = List.of("", "0", E_ACUTE, E_ACUTE.repeat(S_LENGTH),
             EMOJI.repeat(S_LENGTH), "abcdef", "a;'b", "\u65e5\u672c");
+
+    private static final Pattern CANNOT_GROW = Pattern.compile("ERROR: Unable to update record at block (\\d+), slot \\d+");
 
     @TempDir
     Path tempDir;
@@ -100,7 +107,7 @@ class RandomUniqueIndexE2ETest {
 
     /** One random statement, run on the engine and on the model. */
     private void step(QueryEngineImpl engine, Random random, TreeMap<Integer, Row> model, boolean uniqueS,
-            Seen seen, String where) {
+            Seen seen, String where) throws IOException {
         int key = random.nextInt(KEYS);
         int other = random.nextInt(KEYS);
         String s = string(random);
@@ -171,7 +178,11 @@ class RandomUniqueIndexE2ETest {
         String error = engine.doUpdate(sql).getErrorMessage();
 
         // The one failure the model cannot know: a row that grows on a full page (B16, deferred).
-        if (error != null && error.matches("ERROR: Unable to update record at block \\d+, slot \\d+")) {
+        Matcher refused = CANNOT_GROW.matcher(String.valueOf(error));
+        if (refused.matches()) {
+            int needed = bytesOfGrownRows(model, next);
+            int free = freeBytes(engine, Integer.parseInt(refused.group(1)));
+            assertTrue(needed > free, where + ": " + sql + " needs " + needed + " bytes, the page has " + free);
             assertRows(engine, model, where + ": " + sql + " -> " + error);
         } else if (missing || tooLong || duplicate) {
             assertNotNull(error, where + " must fail: " + sql);
@@ -189,6 +200,38 @@ class RandomUniqueIndexE2ETest {
             model.clear();
             next.forEach(row -> model.put(row.getKey(), row.getValue()));
             seen.changed++;
+        }
+    }
+
+    /** Stored size of the rows an UPDATE makes longer: each needs a new place on its page. 0 for other statements. */
+    private static int bytesOfGrownRows(TreeMap<Integer, Row> model, List<Map.Entry<Integer, Row>> next) {
+        if (next.size() != model.size()) {
+            return 0;
+        }
+        int bytes = 0;
+        int i = 0;
+        for (Row before : model.values()) {
+            Row after = next.get(i++).getValue();
+            if (storedSize(after) > storedSize(before)) {
+                bytes += storedSize(after);
+            }
+        }
+        return bytes;
+    }
+
+    /** An INT takes 4 bytes, a string one length byte and its UTF-8 bytes. */
+    private static int storedSize(Row row) {
+        return 4 + 1 + row.s().getBytes(StandardCharsets.UTF_8).length + 1 + row.pad().getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    /** The gap between the slots and the rows, read from the page itself: header 32 bytes, slot 8 bytes. */
+    private static int freeBytes(QueryEngineImpl engine, int blockNumber) throws IOException {
+        Block block = new Block("t.tbl", blockNumber);
+        Page page = engine.bufferPoolForTest().pinBlock(block);
+        try {
+            return page.getInt(4) - 32 - 8 * page.getInt(0);
+        } finally {
+            engine.bufferPoolForTest().unpinBlock(block);
         }
     }
 

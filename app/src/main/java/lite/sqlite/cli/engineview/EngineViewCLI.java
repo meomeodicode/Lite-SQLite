@@ -42,8 +42,6 @@ public final class EngineViewCLI implements CLI {
     /** What the terminal displays; null when unknown, which makes the next frame a full one. */
     private Canvas shown;
     private final String database;
-    /** Statements offered one after another at an empty prompt; Enter runs the one shown. */
-    private final List<String> suggestions;
     private final List<String> history = new ArrayList<>();
     /** What the engine prints while the view is up. */
     private final ByteArrayOutputStream errors = new ByteArrayOutputStream();
@@ -56,7 +54,6 @@ public final class EngineViewCLI implements CLI {
     /** As last drawn; null when there is nothing to scroll. */
     private ScrollBar bar;
     private boolean draggingBar;
-    private int nextSuggestion;
     private boolean panel = true;
     private volatile boolean running;
     private long startedAt;
@@ -65,9 +62,8 @@ public final class EngineViewCLI implements CLI {
     public EngineViewCLI(Terminal terminal, QueryEngineImpl engine, String database, boolean demo) {
         this.terminal = terminal;
         this.engine = engine;
-        this.session = new ShellSession(engine);
+        this.session = new ShellSession(engine, demo);
         this.database = database;
-        this.suggestions = demo ? DemoData.STATEMENTS : List.of();
     }
 
     @Override
@@ -225,17 +221,22 @@ public final class EngineViewCLI implements CLI {
 
     private void submit() {
         String input = text.toString().trim();
+        boolean suggested = false;
         if (input.isEmpty()) {
-            if (suggestions.isEmpty()) {
+            input = session.suggestion();
+            if (input == null) {
                 return;
             }
-            input = suggestions.get(nextSuggestion);
-            nextSuggestion = (nextSuggestion + 1) % suggestions.size();
+            suggested = true;
         }
         history.add(input);
         back = 0;
         setText("");
-        session.run(input);
+        if (suggested) {
+            session.runSuggestion();
+        } else {
+            session.run(input);
+        }
         newWarnings().forEach(session::warn);
         scroll = screen.scrollToNewest(session, panel, terminal.getWidth(), terminal.getHeight());
         running &= !session.wantsQuit();
@@ -284,7 +285,7 @@ public final class EngineViewCLI implements CLI {
         if (!running || width < 20 || height < 8) {
             return;
         }
-        String placeholder = suggestions.isEmpty() ? "type SQL, or .help" : suggestions.get(nextSuggestion);
+        String placeholder = session.suggestion() == null ? "type SQL, or .help" : session.suggestion();
         int step = (int) (elapsedMillis() / EngineViewScreen.STEP_MILLIS);
         Frame frame = screen.draw(session, new Input(text.toString().replace('\n', ' '), cursor, placeholder, scroll, panel, step), database, width, height);
         scroll = Math.min(scroll, frame.maxScroll());

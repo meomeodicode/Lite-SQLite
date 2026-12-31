@@ -8,6 +8,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 import lite.sqlite.server.queryengine.QueryEngine;
 
@@ -18,6 +19,8 @@ import lite.sqlite.server.queryengine.QueryEngine;
 public class ConsoleCLI implements CLI {
     private final QueryEngine queryEngine;
     private final Reader input;
+    /** Null outside the demo database. */
+    private final Lessons lessons;
     private boolean running;
     private TablePrinter tablePrinter;
     
@@ -25,13 +28,19 @@ public class ConsoleCLI implements CLI {
      * Creates a new ConsoleCLI with the specified query engine, reading standard input.
      * 
      * @param queryEngine the query engine to use
+     * @param demo whether the engine holds the sample tables, which the lessons need
      */
-    public ConsoleCLI(QueryEngine queryEngine) {
-        this(queryEngine, System.in, systemInputCharset());
+    public ConsoleCLI(QueryEngine queryEngine, boolean demo) {
+        this(queryEngine, System.in, systemInputCharset(), demo);
     }
 
     ConsoleCLI(QueryEngine queryEngine, InputStream in, Charset charset) {
+        this(queryEngine, in, charset, false);
+    }
+
+    private ConsoleCLI(QueryEngine queryEngine, InputStream in, Charset charset, boolean demo) {
         this.queryEngine = queryEngine;
+        this.lessons = demo ? new Lessons() : null;
         this.input = new BufferedReader(new InputStreamReader(in, charset));
         this.tablePrinter = new TablePrinter();
     }
@@ -59,6 +68,9 @@ public class ConsoleCLI implements CLI {
         System.out.println("Welcome to Lite SQLite CLI");
         System.out.println("Enter SQL commands terminated by semicolon (;)");
         System.out.println("Type 'exit;' to quit");
+        if (lessons != null) {
+            System.out.println("New to databases? Type .learn for lessons, or .next to run the first suggested statement");
+        }
         System.out.println();
         
         cliLoop();
@@ -77,12 +89,12 @@ public class ConsoleCLI implements CLI {
         while (running) {
             String line = readLine();
             if (line == null) {
-                // End of input, also in non-interactive runs: a last statement needs no semicolon.
-                SqlInput.split(pending.toString()).forEach(this::execute);
-                if (running) {
-                    stop();
-                }
+                reportUnfinished(pending.toString());
+                stop();
                 return;
+            }
+            if (pending.toString().isBlank() && lessonCommand(line.strip())) {
+                continue;
             }
             pending.append(line);
             if (line.indexOf(';') < 0) {
@@ -94,7 +106,21 @@ public class ConsoleCLI implements CLI {
         }
     }
 
-    /** The next line with its line end, so that text inside a string stays as typed; null at the end. */
+    /**
+     * The input ended inside a statement. It must not run: a WHERE may be missing, and without it a
+     * DELETE or UPDATE changes every row (D-035).
+     */
+    private static void reportUnfinished(String text) {
+        List<String> unfinished = SqlInput.split(text);
+        if (!unfinished.isEmpty() && !SqlInput.isExit(unfinished.get(0))) {
+            System.err.println("Not run, because it does not end with a semicolon: " + unfinished.get(0));
+        }
+    }
+
+    /**
+     * The next line with its line end, so that text inside a string stays as typed; null at the end
+     * of the input, or when it cannot be read any further.
+     */
     private String readLine() {
         StringBuilder line = new StringBuilder();
         try {
@@ -111,6 +137,50 @@ public class ConsoleCLI implements CLI {
         return line.isEmpty() ? null : line.toString();
     }
 
+    /** Runs {@code .learn} and {@code .next}, which need no semicolon; false for any other line. */
+    private boolean lessonCommand(String line) {
+        String[] words = line.replaceFirst("\\s*;$", "").split("\\s+", 2);
+        if (!words[0].equalsIgnoreCase(".learn") && !words[0].equalsIgnoreCase(".next")) {
+            return false;
+        }
+        if (lessons == null) {
+            System.out.println(Lessons.DEMO_ONLY);
+        } else if (words[0].equalsIgnoreCase(".next")) {
+            runSuggestion();
+        } else if (words.length == 1) {
+            for (int i = 0; i < Lessons.ALL.size(); i++) {
+                System.out.printf("%3d  %s%n", i + 1, Lessons.ALL.get(i).title());
+            }
+            System.out.println("Type .learn and a number to start one, then .next for each statement.");
+        } else if (lessons.start(words[1])) {
+            System.out.println(lessons.heading() + ": " + lessons.current().sql());
+            System.out.println("Type .next to run it.");
+        } else {
+            System.out.println("There is no lesson " + words[1] + ". Type .learn for the list.");
+        }
+        System.out.println();
+        System.out.print("litesql> ");
+        return true;
+    }
+
+    private void runSuggestion() {
+        Lessons.Step step = lessons.current();
+        if (step == null) {
+            System.out.println("That was the last lesson. .learn lists them all.");
+            return;
+        }
+        System.out.println("-- " + lessons.heading());
+        lessons.advance();
+        for (String sql : SqlInput.split(step.sql())) {
+            System.out.println(sql + ";");
+            print(sql);
+        }
+        System.out.println("-- " + step.note());
+        if (lessons.current() != null) {
+            System.out.println("-- Next: " + lessons.current().sql());
+        }
+    }
+
     private void execute(String sql) {
         if (!running) {
             return; // nothing after exit runs
@@ -120,6 +190,12 @@ public class ConsoleCLI implements CLI {
             return;
         }
 
+        print(sql);
+        System.out.println();
+        System.out.print("litesql> ");
+    }
+
+    private void print(String sql) {
         try {
             TableDto result = SqlInput.run(queryEngine, sql);
             if (result.getErrorMessage() == null) {
@@ -130,8 +206,5 @@ public class ConsoleCLI implements CLI {
         } catch (Exception e) {
             System.err.println("Error: " + e.getMessage());
         }
-
-        System.out.println();
-        System.out.print("litesql> ");
     }
 }

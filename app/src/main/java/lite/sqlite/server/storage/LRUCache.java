@@ -104,6 +104,12 @@ public class LRUCache<K,V> {
         }
     }
 
+    /** Like {@link #get}, but not a use: the counters and the eviction order stay as they are. */
+    public V peek(K key) {
+        Node<CacheEntry<K,V>> node = hashTable.get(key);
+        return node == null ? null : node.getData().value;
+    }
+
     public void put(K key, V value) {
         lock.writeLock().lock();
         try {
