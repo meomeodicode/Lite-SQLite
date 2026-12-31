@@ -55,7 +55,9 @@ DELETE FROM table [WHERE condition]
 condition:  column = value  |  column < value  |  column > value
 ```
 
-Anything else, such as `JOIN`, `ORDER BY`, `AND` or `NULL`, gives an error and changes nothing. I would rather have my engine say "no" than guess what you meant with your data.
+Anything else, such as `JOIN`, `ORDER BY`, `AND` or `NULL`, gives an error and changes nothing, and they are yours to extend if you want 🎉.
+<img width="1869" height="976" alt="image" src="https://github.com/user-attachments/assets/ac962795-f31e-43ee-bdc9-f1fde3924a34" />
+
 
 ## How it works
 
@@ -81,12 +83,6 @@ These are the ideas I came here to learn:
 - **Recovery can run any number of times.** Each page stores the log position of its last change, so changes it already holds are skipped.
 - **LRU-2 eviction.** Pages used only once leave memory first, so one long scan cannot push out pages in regular use.
 - **When in doubt, refuse.** If the log cannot repair the damage, the database does not open. Copy the folder before you try to fix it, and never delete `wal.log`.
-
-### Bugs that taught me something
-
-- **The half-read DELETE.** A script that broke off after `DELETE FROM t`, just before its `WHERE`, emptied the whole table. The shell ran what it had so far. Now it wants its semicolon.
-- **The cache feature that did nothing.** My LRU-2 counted every page visit twice, so it behaved like plain LRU. No test failed and no result was wrong. Now I ask of every optimization: which test would notice if it stopped working?
-- **117 green tests, and a typo could still empty a table.** `DELETE FROM t WHER id = 1` deleted every row. Passing tests only answer the questions I thought to ask.
 
 ### Where the code is
 
