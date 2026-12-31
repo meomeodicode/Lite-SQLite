@@ -237,8 +237,10 @@ class LessonsTest {
     @DisplayName("All or nothing: after two refused statements the ids are still 1 and 2")
     void allOrNothing() {
         learn("All or nothing");
-        next();
-        next();
+        for (int step = 0; step < 2; step++) { // without the table, the index and the rows the rest means nothing
+            Entry setUp = next();
+            assertEquals(Tone.GOOD, setUp.tone(), setUp.sql() + " -> " + setUp.note());
+        }
         assertEquals(Tone.BAD, next().tone());
         assertEquals(Tone.BAD, next().tone());
         assertEquals(List.of(List.of("1", "Ann"), List.of("2", "Ben")), next().rows());

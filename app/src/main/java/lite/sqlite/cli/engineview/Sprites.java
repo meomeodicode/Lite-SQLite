@@ -11,7 +11,7 @@ final class Sprites {
     static final int WORDMARK_HEIGHT = 6;
     static final int SMALL_CAT_HEIGHT = 8;
     /** Columns, not pixels, for all widths. */
-    static final int WORDMARK_WIDTH = 74;
+    static final int WORDMARK_WIDTH = 72;
     static final int SMALL_CAT_WIDTH = 20;
     static final int RUNNING_CAT_WIDTH = 40;
     static final int RUNNING_CAT_HEIGHT = 16;
@@ -33,11 +33,11 @@ final class Sprites {
 
     /** One character per column here. Strokes are two columns wide, which makes their blocks square. */
     private static final String[] WORDMARK = {
-        "##.....##..######..#####........######..######...##.....##..######..#####",
-        "##.....##....##....##...........##......##..##...##.....##....##....##...",
-        "##.....##....##....####...####..######..##..##...##.....##....##....####.",
-        "##.....##....##....##...............##..##..##...##.....##....##....##...",
-        "#####..##....##....#####........######..#######..#####..##....##....#####",
+        "######..#######.#######.##...##..#####..######...#####...######.#######",
+        "##...##.##......##......##..##..##...##.##...##.##...##.##......##.....",
+        "######..#####...#####...#####...#######.######..#######..#####..#####..",
+        "##......##......##......##..##..##...##.##...##.##...##......##.##.....",
+        "##......#######.#######.##...##.##...##.######..##...##.######..#######",
     };
 
     /** Half the size of the sprites it is made from, for the header. */

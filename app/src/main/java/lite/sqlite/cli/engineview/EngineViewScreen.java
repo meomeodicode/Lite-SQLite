@@ -167,7 +167,7 @@ final class EngineViewScreen {
         } else if (showsWordmark(canvas.width, canvas.height)) {
             Sprites.wordmark(canvas, MARGIN, 1);
         } else {
-            canvas.text(MARGIN, 0, "Lite-SQLite", Palette.PINK);
+            canvas.text(MARGIN, 0, "Peekabase", Palette.PINK);
         }
         return headerHeight(canvas.width, canvas.height);
     }

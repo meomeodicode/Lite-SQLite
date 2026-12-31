@@ -65,7 +65,7 @@ public class ConsoleCLI implements CLI {
     public void start() {
         running = true;
         
-        System.out.println("Welcome to Lite SQLite CLI");
+        System.out.println("Welcome to Peekabase");
         System.out.println("Enter SQL commands terminated by semicolon (;)");
         System.out.println("Type 'exit;' to quit");
         if (lessons != null) {
