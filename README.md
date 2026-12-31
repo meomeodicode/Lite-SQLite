@@ -1,10 +1,13 @@
+<img width="1884" height="976" alt="image" src="https://github.com/user-attachments/assets/f6ab842e-5334-4096-9508-0e892c54c868" />
+
+
 # Peekabase: peek inside a working database
 
-Ever wonder what happens to your data after you press Enter? I did. Reading about it wasn't enough, so I'm building a database in Java, from the ground up, and leaving the curtains open so you can peek 👀. Sometimes you don't need a 200 MB database, just one you can read.
+Ever wonder what happens to your data after you press "Enter"? I did. Reading about it wasn't enough, so I'm building a database in Java, from the ground up, and leaving the curtains open so you can peek 👀. Sometimes you don't need a 200 MB database, just one you can read.
 
-It has 4 KB pages (basically Tetris for database rows :D), B+ tree indexes, and a write-ahead log, so a power cut never loses a statement it reported as done. The name is peekaboo + database: most engines hide how they work, this one lets you look. It has its own file format, so it can't open SQLite files.
+It has 4 KB pages (basically Tetris for database rows :D), B+ tree indexes, and a write-ahead log, so a power cut never loses a statement it reported as done. The name is peekaboo + database: most engines hide how they work, this one lets you look. The database has its own file format, so it can't open SQLite files.
 
-Please don't put your sensitive data in it. Do break it, read it, and learn from it. I'm still refactoring this codebase (my brain) T_T
+Do break it, read it, and learn from it with me.
 
 ## Try it
 
@@ -14,7 +17,7 @@ You need Java 21. On Windows, from the repository folder:
 .\lite.cmd --demo
 ```
 
-This opens the engine view, my favourite part: a prompt on the left, and on the right the pages in memory and the log records that each statement used. `--demo` works on a temporary database with sample tables, so you can wreck it freely. There is also a cat.
+This opens the engine view: a prompt on the left, and on the right the pages in memory and the log records that each statement used. `--demo` works on a temporary database with sample tables, so you can wreck it freely. There is also a cat.
 
 **New to databases?** I made ten short lessons for you. Keep pressing Enter at the empty prompt. They go from reading rows to indexes, the write-ahead log, atomicity and joins, and each step says what to notice. `.learn` lists them, and `.learn 2` starts one.
 
